@@ -1,0 +1,46 @@
+{
+  "name": "moilgot-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch --import ./scripts/test-preload.mjs --import tsx src/server.ts",
+    "dev:worker": "node --watch --import ./scripts/test-preload.mjs --import tsx src/worker.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "start": "node dist/server.js",
+    "start:worker": "node dist/worker.js",
+    "test": "node --import ./scripts/test-preload.mjs --import tsx --test --test-concurrency=1 tests/*.test.ts",
+    "db:migrate": "node --import ./scripts/test-preload.mjs --import tsx scripts/database.ts migrate",
+    "db:status": "node --import ./scripts/test-preload.mjs --import tsx scripts/database.ts status",
+    "db:check": "node --import ./scripts/test-preload.mjs --import tsx scripts/database.ts check",
+    "setup": "node scripts/setup-env.mjs"
+  },
+  "dependencies": {
+    "cookie": "2.0.1",
+    "dotenv": "18.0.5",
+    "exceljs": "4.4.0",
+    "express": "5.2.1",
+    "google-auth-library": "11.1.0",
+    "nodemailer": "10.0.13",
+    "pg": "8.23.1",
+    "zod": "4.6.5"
+  },
+  "devDependencies": {
+    "@types/express": "5.0.6",
+    "@types/node": "24.19.0",
+    "@types/nodemailer": "8.0.2",
+    "@types/pg": "8.23.1",
+    "@types/supertest": "7.2.1",
+    "supertest": "7.3.0",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2"
+  },
+  "engines": {
+    "node": ">=24.0.0",
+    "npm": ">=11.0.0"
+  },
+  "overrides": {
+    "uuid": "11.1.1"
+  }
+}

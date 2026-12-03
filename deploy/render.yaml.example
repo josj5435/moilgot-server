@@ -1,0 +1,40 @@
+# Set the shared settings in the moilgot-production environment group before the first deployment.
+envVarGroups:
+  - name: moilgot-production
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: 24.14.0
+      - key: DB_SSL_MODE
+        value: require
+      - key: SMTP_REQUIRE_TLS
+        value: 'true'
+
+services:
+  - type: web
+    name: moilgot-api
+    runtime: node
+    plan: 0.5c-512mb
+    region: singapore
+    autoDeployTrigger: 'off'
+    buildCommand: npm ci --include=dev && npm run build
+    preDeployCommand: npm run db:migrate
+    startCommand: npm start
+    healthCheckPath: /api/health/ready
+    envVars:
+      - fromGroup: moilgot-production
+      - key: HOST
+        value: 0.0.0.0
+
+  - type: worker
+    name: moilgot-worker
+    runtime: node
+    plan: 0.5c-512mb
+    region: singapore
+    autoDeployTrigger: 'off'
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm run start:worker
+    maxShutdownDelaySeconds: 70
+    envVars:
+      - fromGroup: moilgot-production

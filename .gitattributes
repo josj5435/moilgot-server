@@ -1,0 +1,2 @@
+# PostgreSQL migration history checksums include the exact SQL file bytes.
+migrations/*.sql -text

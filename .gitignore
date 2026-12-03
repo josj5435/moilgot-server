@@ -1,0 +1,11 @@
+node_modules/
+dist/
+coverage/
+.local/
+deploy/production.env
+.env
+.env.*
+!.env.example
+*.log
+*.tsbuildinfo
+.DS_Store

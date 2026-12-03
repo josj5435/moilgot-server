@@ -1,0 +1,12 @@
+**/node_modules
+**/dist
+**/.git
+**/.env
+**/.env.*
+**/*.log
+**/*.tsbuildinfo
+.local
+coverage
+docs
+*.md
+deploy/*.env
