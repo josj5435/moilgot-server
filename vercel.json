@@ -2,11 +2,12 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
   "fluid": true,
-  "installCommand": "npm ci --include=dev && npm run build",
+  "installCommand": "npm ci --include=dev",
   "buildCommand": "",
   "outputDirectory": "public",
   "functions": {
     "api/result-jobs.mjs": {
+      "installCommand": "npm ci --include=dev && npm run build",
       "includeFiles": "{dist,migrations}/**/*",
       "maxDuration": 120
     }
