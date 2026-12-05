@@ -7,7 +7,7 @@
   "outputDirectory": "public",
   "functions": {
     "api/result-jobs.mjs": {
-      "includeFiles": "migrations/*.sql",
+      "includeFiles": "{dist,migrations}/**/*",
       "maxDuration": 120
     }
   }
