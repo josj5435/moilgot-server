@@ -10,7 +10,7 @@ export type Location = {
   source: 'KAKAO' | 'MANUAL'; address: string; latitude: number; longitude: number;
   placeName: string | null; kakaoPlaceId: string | null; categoryName: string | null;
 };
-export type SearchInput = { query: string; page: number; latitude?: number; longitude?: number };
+export type SearchInput = { query: string; page: number; latitude?: number; longitude?: number; exactAddress?: boolean };
 export type SearchResult = { locations: Location[]; isEnd: boolean };
 export type PlacesProvider = (kind: 'place' | 'address', input: SearchInput) => Promise<SearchResult>;
 export type PlacesConfig = { KAKAO_REST_API_KEY?: string; LOCATION_TOKEN_SECRET?: string };
@@ -23,11 +23,13 @@ const locationSchema = z.strictObject({
 const searchSchema = z.strictObject({
   roomId: z.uuid(), query: z.string().trim().min(1).max(100),
   page: z.coerce.number().int().min(1).max(45).default(1),
+  exact: z.literal('true').optional(),
   latitude: z.coerce.number().min(-90).max(90).optional(),
   longitude: z.coerce.number().min(-180).max(180).optional(),
 }).refine((value) => (value.latitude === undefined) === (value.longitude === undefined));
 const kakaoDocument = z.object({
   address_name: z.string(), road_address_name: z.string().optional(),
+  address_type: z.string().optional(),
   road_address: z.object({ address_name: z.string() }).nullable().optional(),
   x: z.string().min(1).transform(Number).pipe(z.number().min(-180).max(180)),
   y: z.string().min(1).transform(Number).pipe(z.number().min(-90).max(90)),
@@ -40,6 +42,8 @@ export function kakaoProvider(key: string, fetcher: typeof fetch = fetch): Place
     if (!key) throw new ApiError(503, 'KAKAO_NOT_CONFIGURED', '장소 검색을 준비하고 있어요. 잠시 후 다시 시도해 주세요.');
     const url = new URL(`https://dapi.kakao.com/v2/local/search/${kind === 'place' ? 'keyword' : 'address'}.json`);
     url.searchParams.set('query', input.query); url.searchParams.set('page', String(input.page)); url.searchParams.set('size', '15');
+    const exactAddress = kind === 'address' && input.exactAddress;
+    if (exactAddress) url.searchParams.set('analyze_type', 'exact');
     if (kind === 'place' && input.latitude !== undefined && input.longitude !== undefined) {
       url.searchParams.set('x', String(input.longitude)); url.searchParams.set('y', String(input.latitude));
     }
@@ -48,7 +52,8 @@ export function kakaoProvider(key: string, fetcher: typeof fetch = fetch): Place
       if (!response.ok) throw new ApiError(503, response.status === 429 ? 'KAKAO_QUOTA_EXCEEDED' : 'KAKAO_UNAVAILABLE',
         response.status === 429 ? '검색 요청이 많아 잠시 쉬고 있어요. 나중에 다시 검색해 주세요.' : '장소 검색 연결을 확인하고 있어요. 다시 시도해 주세요.');
       const data = kakaoResponse.parse(await response.json());
-      const locations = data.documents.map((row) => locationSchema.parse({
+      const documents = exactAddress ? data.documents.filter((row) => row.address_type === 'ROAD_ADDR' || row.address_type === 'REGION_ADDR') : data.documents;
+      const locations = documents.map((row) => locationSchema.parse({
         source: kind === 'place' ? 'KAKAO' : 'MANUAL', address: row.road_address_name || row.road_address?.address_name || row.address_name,
         latitude: row.y, longitude: row.x, placeName: kind === 'place' ? row.place_name || null : null,
         kakaoPlaceId: kind === 'place' ? row.id ?? null : null, categoryName: kind === 'place' ? row.category_name || null : null,
@@ -85,16 +90,16 @@ export class LocationTickets {
 
 export function placesRouter(pool: Pool, provider: PlacesProvider, tickets: LocationTickets, configured: boolean) {
   const router = Router();
-  router.get('/places/config', (_request, response) => response.json({ searchAvailable: configured }));
+  router.get('/places/config', (_request, response) => response.json({ searchAvailable: configured, jsonImportSupported: true }));
   for (const [path, kind] of [['/places/search', 'place'], ['/addresses/search', 'address']] as const) {
     router.get(path, rateLimit(60, 60000), async (request, response) => {
       const session = requireSession(request);
-      const input = parse(searchSchema, request.query);
+      const { exact, ...input } = parse(searchSchema, request.query);
       request.params.roomId = input.roomId;
       const { room, member } = await access(pool, request);
       checkOpen(room); checkStrict(room, request);
       if (!member) throw new ApiError(403, 'PARTICIPANT_REQUIRED', '초대 코드로 먼저 입장해 주세요.');
-      const result = await provider(kind, input);
+      const result = await provider(kind, kind === 'address' && exact ? { ...input, exactAddress: true } : input);
       response.json({ items: result.locations.map((location) => ({ ...location,
         selectionToken: tickets.issue(locationSchema.parse(location), room.id, session.userId) })),
         page: input.page, isEnd: result.isEnd });

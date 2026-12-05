@@ -23,9 +23,9 @@ const provider: PlacesProvider = async (kind, input) => ({ isEnd: input.page >= 
   latitude: 37.5665, longitude: 126.978, placeName: kind === 'place' ? `모임 카페 ${input.query}` : null,
   kakaoPlaceId: kind === 'place' ? input.query.replace(/\D/g, '') || '100' : null, categoryName: kind === 'place' ? '음식점 > 카페' : null,
 }] });
-function app(useProvider = true) {
+function app(useProvider = true, placesProvider = provider) {
   return createApp(pool, { NODE_ENV: 'test', APP_BASE_URL: origin, GOOGLE_CLIENT_ID: 'test-google-client' }, {
-    placesProvider: useProvider ? provider : undefined, googleVerifier: async (credential) => JSON.parse(credential) as GoogleClaims,
+    placesProvider: useProvider ? placesProvider : undefined, googleVerifier: async (credential) => JSON.parse(credential) as GoogleClaims,
   });
 }
 async function mutate(agent: Agent, method: 'post' | 'patch' | 'delete' | 'put', path: string, body?: object) {
@@ -38,8 +38,8 @@ async function outsiderSession(agent: Agent) {
     .send({ credential: JSON.stringify({ sub: randomUUID(), nonce: csrf.body.googleNonce }) });
   assert.equal(result.status, 200, result.text);
 }
-async function fixture(changes: Record<string, unknown> = {}, useProvider = true) {
-  const application = app(useProvider), owner = request.agent(application), participant = request.agent(application);
+async function fixture(changes: Record<string, unknown> = {}, useProvider = true, placesProvider = provider) {
+  const application = app(useProvider, placesProvider), owner = request.agent(application), participant = request.agent(application);
   const result = await mutate(owner, 'post', '/rooms', { username: `u_${randomUUID().replaceAll('-', '').slice(0, 20)}`, title: '지도 모임', resultEmail: 'typed@example.test', nickname: '방장닉네임', ...changes });
   assert.equal(result.status, 201, result.text);
   const room = result.body.room;
@@ -86,6 +86,38 @@ test('verified search selections register canonical coordinates and only the fix
   assert.equal(candidate.mapUrl, 'https://map.kakao.com/link/map/110'); assert(candidate.directionsUrl.startsWith('https://map.kakao.com/link/to/'));
   assert(!('participantId' in candidate)); assert(!('userId' in candidate));
   assert.equal((await participant.get(`/api/rooms/${room.id}/me`)).body.currentCandidateCount, 1);
+});
+
+test('JSON address lookup uses exact building addresses and registers through the existing session and quota', async () => {
+  let searches = 0;
+  const addressProvider = kakaoProvider('test-key', async (value) => {
+    const url = new URL(String(value));
+    assert.equal(url.searchParams.get('analyze_type'), 'exact');
+    searches++;
+    return Response.json({ meta: { is_end: true }, documents: [
+      { address_name: '서울 중구', address_type: 'REGION', x: '127.1', y: '37.2' },
+      { address_name: '서울 중구 세종대로 110', address_type: 'ROAD_ADDR', x: '127.2', y: '37.3' },
+    ] });
+  });
+  const { application, owner, participant, room } = await fixture({ suggestionLimit: 1, candidateReviewRequired: true }, true, addressProvider);
+  const address = '/api/addresses/search';
+  const query = { roomId: room.id, query: '서울 중구 세종대로 110', exact: 'true' };
+  assert.equal((await request(application).get('/api/places/config').expect(200)).body.jsonImportSupported, true);
+  await request(application).post('/api/actions/places').send({}).expect(404);
+  await request(application).get(address).query(query).expect(401);
+  assert.equal(searches, 0);
+  const lookup = await participant.get(address).query(query).expect(200);
+  assert.equal(lookup.body.items.length, 1);
+  const item = lookup.body.items[0];
+  assert.equal(item.address, query.query);
+  const path = `/rooms/${room.id}/candidates`;
+  assert.equal((await mutate(owner, 'post', path, body(room, item))).body.code, 'LOCATION_SELECTION_EXPIRED');
+  const result = await mutate(participant, 'post', path, body(room, item));
+  assert.equal(result.status, 201, result.text);
+  assert.equal(result.body.candidate.reviewStatus, 'PENDING');
+  assert.equal(result.body.candidate.latitude, 37.3);
+  const next = await mutate(participant, 'post', path, body(room, item, { placeName: '다른 장소 이름' }));
+  assert.equal(next.body.code, 'SUGGESTION_LIMIT_REACHED');
 });
 
 test('optional host review hides pending suggestions, records decisions once and finalizes only approved candidates', async () => {
