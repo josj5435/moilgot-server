@@ -24,7 +24,12 @@ export default async function handler(request, response) {
   let pool;
   try {
     const env = loadEnvironment();
-    pool = createPool({ ...env, DB_POOL_MAX: 2 });
+    const dbHostname = new URL(env.DATABASE_URL).hostname;
+    const usesSupabase = dbHostname.endsWith('.pooler.supabase.com') ||
+      /^db\.[a-z0-9]+\.supabase\.co$/.test(dbHostname);
+    const dbCertificate = env.DB_SSL_CA_FILE?.trim() ||
+      (usesSupabase ? 'certificates/supabase-prod-ca-2021.crt' : undefined);
+    pool = createPool({ ...env, DB_POOL_MAX: 2, DB_SSL_CA_FILE: dbCertificate });
     const result = await runResultJobs(pool, env);
     console.log('Result jobs completed:', result);
     return response.status(200).json(result);

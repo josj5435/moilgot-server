@@ -8,7 +8,7 @@
   "functions": {
     "api/result-jobs.mjs": {
       "installCommand": "npm ci --include=dev && npm run build",
-      "includeFiles": "{dist,migrations}/**/*",
+      "includeFiles": "{dist,migrations,certificates}/**/*",
       "maxDuration": 120
     }
   }
