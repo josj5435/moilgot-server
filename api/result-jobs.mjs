@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { loadEnvironment } from '../dist/config/env.js';
+import { ConfigurationError, loadEnvironment } from '../dist/config/env.js';
 import { createPool } from '../dist/db/pool.js';
 import { runResultJobs } from '../dist/modules/result-jobs.js';
 
@@ -28,8 +28,12 @@ export default async function handler(request, response) {
     const result = await runResultJobs(pool, env);
     console.log('Result jobs completed:', result);
     return response.status(200).json(result);
-  } catch {
-    console.error('Result jobs failed. Check the database connection, migration status, and worker environment settings.');
-    return response.status(503).json({ error: 'RESULT_JOBS_FAILED' });
+  } catch (error) {
+    const code = error?.code;
+    const reason = error instanceof ConfigurationError ? error.message
+      : typeof code === 'string' && /^[A-Z0-9_]{3,60}$/.test(code) ? code
+      : error?.message === 'Pending database migrations.' ? 'SCHEMA_NOT_CURRENT' : 'UNEXPECTED';
+    console.error('Result jobs failed:', reason);
+    return response.status(503).json({ error: 'RESULT_JOBS_FAILED', reason });
   } finally { await pool?.end(); }
 }
