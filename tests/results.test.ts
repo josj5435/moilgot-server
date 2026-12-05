@@ -169,6 +169,31 @@ test('a room without candidates finalizes once with an empty snapshot', async ()
   assert.deepEqual(response.body, { status: 'READY', candidates: [] });
 });
 
+test('opening results finalizes only the requested room for its host, even without a worker', async () => {
+  const owner = await user();
+  const other = await user();
+  const roomId = await room(owner.id);
+  const unrelated = await room(other.id);
+  const member = await participant(roomId, owner.id, '생성자');
+  const place = await candidate(roomId, member, '워커 없이 집계한 장소');
+  await vote(roomId, place, member, 1);
+  const app = createApp(pool);
+  const url = `/api/rooms/${roomId}/results`;
+  await request(app).get(url).set('Cookie', other.cookie).expect(403);
+  assert.equal((await pool.query('SELECT id FROM room_results WHERE room_id=$1', [roomId])).rowCount, 0);
+
+  const views = await Promise.all(Array.from({ length: 2 }, () => request(app).get(url).set('Cookie', owner.cookie)));
+  assert(views.every((view) => [200, 202].includes(view.status)));
+  const result = await request(app).get(url).set('Cookie', owner.cookie).expect(200).expect('Cache-Control', 'private, no-store');
+  assert.equal(result.body.candidates[0].placeName, '워커 없이 집계한 장소');
+  await request(app).get(`${url}.xlsx`).set('Cookie', owner.cookie).expect(200);
+
+  const stored = (await pool.query(`SELECT r.room_id,count(j.id)::int AS mail_jobs FROM room_results r
+    LEFT JOIN mail_jobs j ON j.result_id=r.id WHERE r.room_id=ANY($1::uuid[]) GROUP BY r.room_id`, [[roomId, unrelated]])).rows;
+  assert.deepEqual(stored, [{ room_id: roomId, mail_jobs: 1 }]);
+  assert.equal(await finalizeDueRooms(pool), 1);
+});
+
 test('a locked room whose deadline is extended stays open', async () => {
   const owner = await user();
   const roomId = await room(owner.id);

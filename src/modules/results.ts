@@ -87,6 +87,15 @@ export async function finalizeDueRooms(pool: Pool, limit = 25) {
   return finalized;
 }
 
+async function finalizeRequestedRoom(pool: Pool, roomId: string) {
+  await withTransaction(pool, async (client) => {
+    const room = (await client.query<DueRoom>(`SELECT * FROM rooms WHERE id=$1 AND status='OPEN'
+      AND expires_at<=clock_timestamp() AND retention_expires_at>clock_timestamp()
+      FOR UPDATE SKIP LOCKED`, [roomId])).rows[0];
+    if (room) await finalizeLockedRoom(client, room);
+  });
+}
+
 export async function cleanupExpiredRooms(pool: Pool, limit = 25) {
   const removed = await withTransaction(pool, async (client) => {
     const rooms = (await client.query<{ id: string }>(`SELECT id FROM rooms WHERE retention_expires_at<=clock_timestamp()
@@ -133,17 +142,27 @@ type ResultRow = { room_title: string; expires_at: Date; finalized_at: Date;
   participant_count: number; voter_count: number; candidate_count: number; total_up_count: number; total_down_count: number;
   candidate_rows: ResultCandidateRow[] };
 
+async function readResult(pool: Pool, roomId: string) {
+  return (await pool.query<ResultRow>(`SELECT room_title,expires_at,finalized_at,participant_count,
+    voter_count,candidate_count,total_up_count,total_down_count,
+    (SELECT coalesce(json_agg(rc ORDER BY rc.display_order),'[]'::json)
+      FROM result_candidates rc WHERE rc.result_id=room_results.id) AS candidate_rows
+    FROM room_results WHERE room_id=$1 AND access_expires_at>clock_timestamp()`, [roomId])).rows[0];
+}
+
 export function resultsRouter(pool: Pool) {
   const router = Router();
   router.get('/rooms/:roomId/results', async (request, response) => {
     parse(z.uuid(), request.params.roomId);
     const { room } = await access(pool, request, true);
     if (room.expires_at > room.now) throw new ApiError(409, 'ROOM_OPEN', '모임 마감 후 결과를 볼 수 있어요.');
-    const result = (await pool.query<ResultRow>(`SELECT room_title,expires_at,finalized_at,participant_count,
-      voter_count,candidate_count,total_up_count,total_down_count,
-      (SELECT coalesce(json_agg(rc ORDER BY rc.display_order),'[]'::json)
-        FROM result_candidates rc WHERE rc.result_id=room_results.id) AS candidate_rows
-      FROM room_results WHERE room_id=$1 AND access_expires_at>clock_timestamp()`, [room.id])).rows[0];
+    let result = await readResult(pool, room.id);
+    if (!result) {
+      // A host can still get a result when the scheduled runner has not reached this room yet.
+      await finalizeRequestedRoom(pool, room.id);
+      result = await readResult(pool, room.id);
+    }
+    response.set('Cache-Control', 'private, no-store');
     if (!result) {
       if (room.retention_expires_at <= (await pool.query<{ now: Date }>('SELECT clock_timestamp() AS now')).rows[0].now)
         throw new ApiError(410, 'ROOM_EXPIRED', '마감 후 7일이 지나 결과를 볼 수 없어요.');

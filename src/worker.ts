@@ -1,15 +1,20 @@
 import { loadEnvironment, ConfigurationError } from './config/env.js';
 import { createPool } from './db/pool.js';
-import { getSchemaState } from './db/migrations.js';
-import { cleanupExpiredRooms, cleanupOrphanGuests, finalizeDueRooms } from './modules/results.js';
 import { processMailJobs, smtpSender } from './modules/mail.js';
+import { checkResultDatabase, maintainResults, runResultJobs } from './modules/result-jobs.js';
 
 async function main() {
   const env = loadEnvironment();
   const pool = createPool(env);
+  if (process.argv.includes('--once')) {
+    try {
+      const { finalized, removed, orphans, processed } = await runResultJobs(pool, env, 5);
+      console.log(`Result jobs: finalized ${finalized}, removed ${removed} expired rooms and ${orphans} orphan guests, processed ${processed} mail jobs.`);
+    } finally { await pool.end(); }
+    return;
+  }
   try {
-    await pool.query('SELECT 1');
-    if ((await getSchemaState(pool)).status !== 'current') throw new Error('Pending database migrations.');
+    await checkResultDatabase(pool);
   } catch (error) { await pool.end(); throw error; }
 
   let stopping = false;
@@ -19,13 +24,7 @@ async function main() {
   const cycle = () => {
     if (stopping || running) return;
     running = (async () => {
-      let finalized = 0;
-      let removed = 0;
-      let orphans = 0;
-      let batch: number;
-      do { batch = await finalizeDueRooms(pool); finalized += batch; } while (!stopping && batch === 25);
-      do { batch = await cleanupExpiredRooms(pool); removed += batch; } while (!stopping && batch === 25);
-      do { batch = await cleanupOrphanGuests(pool); orphans += batch; } while (!stopping && batch === 25);
+      const { finalized, removed, orphans } = await maintainResults(pool, () => !stopping);
       if (finalized || removed || orphans) console.log(`Result worker: finalized ${finalized}, removed ${removed} expired rooms and ${orphans} orphan guests.`);
     })().catch(() => {
       console.error('Result worker cycle failed; it will retry on the next interval.');

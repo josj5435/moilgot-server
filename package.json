@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit",
     "start": "node dist/server.js",
     "start:worker": "node dist/worker.js",
+    "results:once": "node dist/worker.js --once",
     "test": "node --import ./scripts/test-preload.mjs --import tsx --test --test-concurrency=1 tests/*.test.ts",
     "db:migrate": "node --import ./scripts/test-preload.mjs --import tsx scripts/database.ts migrate",
     "db:status": "node --import ./scripts/test-preload.mjs --import tsx scripts/database.ts status",
