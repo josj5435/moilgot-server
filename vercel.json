@@ -1,0 +1,14 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "fluid": true,
+  "installCommand": "npm ci --include=dev && npm run build",
+  "buildCommand": "",
+  "outputDirectory": "public",
+  "functions": {
+    "api/result-jobs.mjs": {
+      "includeFiles": "migrations/*.sql",
+      "maxDuration": 120
+    }
+  }
+}
