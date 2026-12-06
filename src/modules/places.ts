@@ -88,9 +88,11 @@ export class LocationTickets {
   }
 }
 
-export function placesRouter(pool: Pool, provider: PlacesProvider, tickets: LocationTickets, configured: boolean) {
+export function placesRouter(pool: Pool, provider: PlacesProvider, tickets: LocationTickets, configured: boolean, aiRecommendationLimit = 0) {
   const router = Router();
-  router.get('/places/config', (_request, response) => response.json({ searchAvailable: configured, jsonImportSupported: true }));
+  router.get('/places/config', (_request, response) => response.json({
+    searchAvailable: configured, jsonImportSupported: true, ...(aiRecommendationLimit > 0 ? { aiRecommendationLimit } : {}),
+  }));
   for (const [path, kind] of [['/places/search', 'place'], ['/addresses/search', 'address']] as const) {
     router.get(path, rateLimit(60, 60000), async (request, response) => {
       const session = requireSession(request);

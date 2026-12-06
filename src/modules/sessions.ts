@@ -114,12 +114,12 @@ export function checkRoomSession(session: Session, roomId: string) {
 }
 
 // Bounded, per-process limiter. Proxy headers are deliberately not trusted.
-export function rateLimit(limit: number, windowMs: number): RequestHandler {
+export function rateLimit(limit: number, windowMs: number, keyFor = (request: Request) => request.ip ?? 'unknown'): RequestHandler {
   const counters = new Map<string, { count: number; until: number }>();
   return (request, response, next) => {
     const now = Date.now();
     for (const [key, value] of counters) if (value.until <= now) counters.delete(key);
-    const key = request.ip ?? 'unknown';
+    const key = keyFor(request);
     const counter = counters.get(key) ?? { count: 0, until: now + windowMs };
     if ((!counters.has(key) && counters.size >= 10000) || counter.count >= limit) {
       response.setHeader('Retry-After', Math.max(1, Math.ceil((counter.until - now) / 1000)));
