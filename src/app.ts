@@ -16,9 +16,11 @@ import type { MailConfig } from './modules/mail.js';
 import { placesRouter, kakaoProvider, LocationTickets } from './modules/places.js';
 import type { PlacesConfig, PlacesProvider } from './modules/places.js';
 import { candidateRoutesRouter } from './modules/candidate-routes.js';
-import { aiRecommendationsRouter, maxAiRecommendations } from './modules/ai-recommendations.js';
+import { aiRecommendationsRouter } from './modules/ai-recommendations.js';
+import { createGeminiProvider, maxAiRecommendations } from './modules/gemini.js';
+import type { GeminiConfig } from './modules/gemini.js';
 
-type AppConfig = AuthConfig & PlacesConfig & Partial<MailConfig> & { GEMINI_API_KEY?: string };
+type AppConfig = AuthConfig & PlacesConfig & Partial<MailConfig> & GeminiConfig;
 
 export function createApp(pool: Pool, config: AppConfig = defaultAuthConfig, options: { googleVerifier?: GoogleVerifier; supabaseFetch?: typeof fetch; inviteCodeGenerator?: () => string; placesProvider?: PlacesProvider } = {}) {
   const app = express();
@@ -51,9 +53,9 @@ export function createApp(pool: Pool, config: AppConfig = defaultAuthConfig, opt
   const tickets = new LocationTickets(config.LOCATION_TOKEN_SECRET);
   const placesProvider = options.placesProvider ?? kakaoProvider(config.KAKAO_REST_API_KEY ?? '');
   const placesConfigured = Boolean(config.KAKAO_REST_API_KEY || options.placesProvider);
-  const geminiKey = placesConfigured ? config.GEMINI_API_KEY ?? '' : '';
-  app.use('/api', placesRouter(pool, placesProvider, tickets, placesConfigured, geminiKey ? maxAiRecommendations : 0));
-  app.use('/api', aiRecommendationsRouter(pool, sessions, placesProvider, tickets, geminiKey));
+  const recommend = placesConfigured ? createGeminiProvider(config) : undefined;
+  app.use('/api', placesRouter(pool, placesProvider, tickets, placesConfigured, recommend ? maxAiRecommendations : 0));
+  app.use('/api', aiRecommendationsRouter(pool, sessions, placesProvider, tickets, recommend));
   app.use('/api', candidatesRouter(pool, sessions, tickets));
   app.use('/api', candidateRoutesRouter(pool, sessions, config.KAKAO_REST_API_KEY ?? ''));
   app.use('/api', votesRouter(pool, sessions));

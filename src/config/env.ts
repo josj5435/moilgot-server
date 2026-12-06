@@ -19,6 +19,12 @@ const environmentSchema = z.object({
   SUPABASE_PUBLISHABLE_KEY: z.string().trim().default('').refine(value => !value || /^sb_publishable_[a-zA-Z0-9_-]+$/.test(value)),
   KAKAO_REST_API_KEY: z.string().trim().default(''),
   GEMINI_API_KEY: z.string().trim().default(''),
+  GEMINI_FUNCTION_URL: z.string().trim().default('').refine((value) => {
+    if (!value) return true;
+    const url = URL.parse(value);
+    return url?.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash;
+  }),
+  GEMINI_FUNCTION_SECRET: z.string().trim().default('').refine((value) => !value || /^[!-~]{32,128}$/.test(value)),
   LOCATION_TOKEN_SECRET: z.string().default('').refine((value) => !value || value.length >= 32),
   SMTP_HOST: z.string().trim().default(''),
   SMTP_PORT: z.preprocess((value) => value === '' ? undefined : value, z.coerce.number().int().min(1).max(65535).default(587)),

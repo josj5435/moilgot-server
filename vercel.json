@@ -10,6 +10,12 @@
       "installCommand": "npm ci --include=dev && npm run build",
       "includeFiles": "{dist,migrations,certificates}/**/*",
       "maxDuration": 120
+    },
+    "api/gemini-recommendations.mjs": {
+      "installCommand": "npm ci --include=dev && npm run build",
+      "includeFiles": "dist/{middleware,modules}/**/*",
+      "maxDuration": 30,
+      "regions": ["iad1"]
     }
   }
 }
