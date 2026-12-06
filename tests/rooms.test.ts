@@ -166,6 +166,11 @@ test('Naver login restores strict room access and can link to an existing Google
   const naverUser = (await naver.get('/api/me').expect(200)).body.user;
   assert.equal(naverUser.authMethod, 'NAVER');
   const created = await room(naver, { participantAuthLevel: 'STRICT' });
+  const lenient = await room(request.agent(app));
+  const naverReentry = await mutate(naver, 'post', '/auth/login', { code: lenient.inviteCode, username: 'owner_id' });
+  assert.equal(naverReentry.status, 200, naverReentry.text);
+  assert.equal(naverReentry.headers['set-cookie'], undefined);
+  assert.equal((await naver.get('/api/me').expect(200)).body.user.authMethod, 'NAVER');
   assert.equal((await member.get(`/api/invites/${created.inviteCode}`).expect(200)).body.requiresSocialLogin, true);
   assert.equal((await login(member, 'naver.member.token', 'custom:naver')).status, 200);
   assert.equal((await mutate(member, 'post', '/rooms/join', { code: created.inviteCode, nickname: '네이버참여자' })).status, 200);
@@ -184,6 +189,8 @@ test('Naver login restores strict room access and can link to an existing Google
   assert.equal((await login(returningOwner, 'naver.owner.token', 'custom:naver')).status, 200);
   assert.equal((await returningOwner.get('/api/me').expect(200)).body.user.id, linked.id);
   await returningOwner.get(`/api/rooms/${created.id}/settings`).expect(200);
+  await returningOwner.get(`/api/rooms/${lenient.id}/settings`).expect(200);
+  assert((await returningOwner.get('/api/me/rooms').expect(200)).body.rooms.some((item: { id: string }) => item.id === lenient.id));
   await google.get(`/api/rooms/${created.id}/settings`).expect(200);
 });
 
@@ -302,21 +309,62 @@ test('strict rooms require Google and same account restores fixed nickname and M
   await second.get(`/api/rooms/${created.id}`).expect(200);
   assert.equal((await request.agent(app).get('/api/me/rooms')).status, 401);
 });
-test('My Rooms excludes unjoined, lenient and closed participant rooms; retains closed strict owner for seven days', async () => {
+test('My Rooms lists both room types and retains closed owner rooms for seven days', async () => {
   const app = application(), owner = request.agent(app), sub = randomUUID(); await google(owner, sub);
   const strict = await room(owner, { participantAuthLevel: 'STRICT' });
   const participantSub = randomUUID(), member = request.agent(app); await google(member, participantSub);
   await mutate(member, 'post', '/rooms/join', { code: strict.inviteCode, nickname: '구글참여자' });
-  const lenient = await room(owner); assert.equal((await owner.get('/api/me/rooms')).status, 403);
-  await google(owner, sub); const other = request.agent(app); await google(other);
-  assert(!(await other.get('/api/me/rooms')).body.rooms.some((r: { id: string }) => r.id === strict.id));
-  assert(!(await owner.get('/api/me/rooms')).body.rooms.some((r: { id: string }) => r.id === lenient.id));
+  const lenient = await room(owner);
+  assert.equal((await owner.get('/api/me').expect(200)).body.user.authMethod, 'GOOGLE');
+  const other = request.agent(app); await google(other);
+  assert.deepEqual((await other.get('/api/me/rooms').expect(200)).body.rooms, []);
+  assert((await owner.get('/api/me/rooms').expect(200)).body.rooms.some((r: { id: string }) => r.id === lenient.id));
   await close(strict.id);
   assert((await owner.get('/api/me/rooms')).body.rooms.some((r: { id: string }) => r.id === strict.id));
   assert(!(await member.get('/api/me/rooms')).body.rooms.some((r: { id: string }) => r.id === strict.id));
   await member.get(`/api/rooms/${strict.id}`).expect(403);
   await close(strict.id, true); assert(!(await owner.get('/api/me/rooms')).body.rooms.some((r: { id: string }) => r.id === strict.id));
   await owner.get(`/api/rooms/${strict.id}`).expect(410);
+});
+test('room ID registration and re-entry preserve the social session and the original participant records', async () => {
+  const app = application(), social = request.agent(app), subject = randomUUID();
+  await google(social, subject);
+  const userId = (await social.get('/api/me').expect(200)).body.user.id;
+  const first = await room(request.agent(app)), second = await room(request.agent(app));
+  const registered = await mutate(social, 'post', '/auth/accounts', { code: first.inviteCode, username: 'linked_id', nickname: '계정참여자' });
+  assert.equal(registered.status, 201, registered.text);
+  assert.equal(registered.headers['set-cookie'], undefined);
+
+  const prior = await participant(app, second, 'original_id', '이전참여자');
+  const priorId = (await prior.get('/api/me').expect(200)).body.user.id;
+  const participantId = (await pool.query('SELECT id FROM room_participants WHERE room_id=$1 AND user_id=$2', [second.id, priorId])).rows[0].id;
+  const placeId = await candidate(second.id, participantId);
+  const voteId = randomUUID();
+  await pool.query('INSERT INTO votes(id,room_id,candidate_id,participant_id,value) VALUES($1,$2,$3,$4,1)', [voteId, second.id, placeId, participantId]);
+  const reentry = await mutate(social, 'post', '/auth/login', { code: second.inviteCode, username: 'original_id' });
+  assert.equal(reentry.status, 200, reentry.text);
+  assert.equal(reentry.headers['set-cookie'], undefined);
+  assert.deepEqual((await social.get('/api/me').expect(200)).body.user, {
+    id: userId, authMethod: 'GOOGLE', roomId: null, username: null, hasGoogle: true, hasNaver: false,
+  });
+
+  const returning = request.agent(app);
+  await google(returning, subject);
+  const listed = (await returning.get('/api/me/rooms').expect(200)).body.rooms;
+  assert.deepEqual(new Set(listed.map((item: { id: string }) => item.id)), new Set([first.id, second.id]));
+  const restored = (await returning.get(`/api/rooms/${second.id}/me`).expect(200)).body;
+  assert.equal(restored.nickname, '이전참여자');
+  assert.equal(restored.username, 'original_id');
+  assert.equal(restored.currentCandidateCount, 1);
+  assert.deepEqual((await pool.query('SELECT participant_id FROM votes WHERE id=$1', [voteId])).rows, [{ participant_id: participantId }]);
+
+  const other = request.agent(app);
+  await google(other);
+  assert.equal((await mutate(other, 'post', '/auth/login', { code: second.inviteCode, username: 'original_id' })).body.code, 'ROOM_ID_ALREADY_LINKED');
+  assert.deepEqual((await other.get('/api/me/rooms').expect(200)).body.rooms, []);
+  assert.equal((await prior.get('/api/me').expect(200)).body.user.authMethod, 'LOGIN_ID');
+  assert.equal((await google(prior, randomUUID(), true)).body.code, 'ROOM_ID_ALREADY_LINKED');
+  await prior.get(`/api/rooms/${first.id}`).expect(403);
 });
 test('legacy multi-room ID connection preserves all participant, candidate and vote IDs before switching session', async () => {
   const app = application(), a = await room(request.agent(app)), b = await room(request.agent(app));

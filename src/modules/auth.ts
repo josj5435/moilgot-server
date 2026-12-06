@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import type { Request, Response } from 'express';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { randomUUID } from 'node:crypto';
 import { OAuth2Client } from 'google-auth-library';
 import { z } from 'zod';
@@ -26,6 +26,28 @@ const loginSchema = z.strictObject({ code: z.string().regex(/^[A-Z0-9]{5}$/), us
 const registerSchema = loginSchema.extend({ nickname: nicknameSchema });
 const credentialSchema = z.strictObject({ credential: z.string().min(1).max(12000) });
 const supabaseLoginSchema = z.strictObject({ provider: z.enum(['google', 'custom:naver']).default('google') });
+type RoomIdentity = { id: string; user_id: string };
+
+async function hasSocialIdentity(client: PoolClient, userId: string) {
+  const result = await client.query("SELECT 1 FROM user_identities WHERE user_id=$1 AND provider IN ('GOOGLE', 'NAVER') LIMIT 1", [userId]);
+  return Boolean(result.rowCount);
+}
+
+async function connectRoomIdentity(client: PoolClient, roomId: string, identity: RoomIdentity, userId: string) {
+  if (await hasSocialIdentity(client, identity.user_id)) {
+    throw new ApiError(409, 'ROOM_ID_ALREADY_LINKED', '이미 다른 소셜 계정에 연결된 방 아이디예요. 연결한 계정으로 입장해 주세요.');
+  }
+  const existing = await client.query(`SELECT 1 FROM room_participants WHERE room_id=$1 AND user_id=$2
+    UNION ALL SELECT 1 FROM user_identities WHERE room_id=$1 AND user_id=$2 LIMIT 1`, [roomId, userId]);
+  if (existing.rowCount) {
+    throw new ApiError(409, 'ROOM_MEMBERSHIP_EXISTS', '이 소셜 계정으로 이미 참여한 모임이에요. 내 모임에서 다시 입장해 주세요.');
+  }
+  // Candidate and vote records reference the participant ID, which stays the same.
+  await client.query('UPDATE room_participants SET user_id=$1 WHERE room_id=$2 AND user_id=$3', [userId, roomId, identity.user_id]);
+  await client.query('UPDATE rooms SET owner_user_id=$1 WHERE id=$2 AND owner_user_id=$3', [userId, roomId, identity.user_id]);
+  await client.query('UPDATE room_settings_history SET changed_by_user_id=$1 WHERE room_id=$2 AND changed_by_user_id=$3', [userId, roomId, identity.user_id]);
+  await client.query('UPDATE user_identities SET user_id=$1 WHERE id=$2', [userId, identity.id]);
+}
 
 export function authRouter(pool: Pool, sessions: Sessions, verifier: GoogleVerifier = verifyGoogle, supabaseFetch: typeof fetch = fetch) {
   const router = Router();
@@ -54,7 +76,7 @@ export function authRouter(pool: Pool, sessions: Sessions, verifier: GoogleVerif
       CASE WHEN r.status='CLOSED' OR r.expires_at<=clock_timestamp() THEN 'CLOSED' ELSE 'OPEN' END AS status,
       CASE WHEN r.owner_user_id=$1 THEN 'OWNER' ELSE 'PARTICIPANT' END AS role
       FROM room_participants p JOIN rooms r ON r.id=p.room_id WHERE p.user_id=$1
-      AND r.participant_auth_level='STRICT' AND r.retention_expires_at>clock_timestamp()
+      AND r.retention_expires_at>clock_timestamp()
       AND ((r.status='OPEN' AND r.expires_at>clock_timestamp()) OR r.owner_user_id=$1)
       ORDER BY r.expires_at,r.id`, [s.userId])).rows;
     response.json({ rooms: rows.map(r => ({ id: r.id, title: r.title, status: r.status, role: r.role,
@@ -80,36 +102,47 @@ export function authRouter(pool: Pool, sessions: Sessions, verifier: GoogleVerif
   router.post(['/auth/accounts', '/auth/login'], async (request, response) => {
     const registering = request.path.endsWith('/accounts');
     const input = registering ? parse(registerSchema, request.body) : parse(loginSchema, request.body);
-    if (request.session?.method === 'GUEST_LEGACY') throw new ApiError(409, 'LEGACY_ID_REQUIRED', '먼저 기존 방들의 아이디를 연결해 주세요.');
+    const current = request.session;
+    const social = current && isSocialAuth(current.method) ? current : null;
+    if (current?.method === 'GUEST_LEGACY') throw new ApiError(409, 'LEGACY_ID_REQUIRED', '먼저 기존 방들의 아이디를 연결해 주세요.');
     try {
       const result = await withTransaction(pool, async client => {
         const found = await client.query('SELECT id FROM rooms WHERE invite_code=$1', [input.code]);
         if (!found.rowCount) throw new ApiError(404, 'ROOM_NOT_FOUND', '초대 코드를 다시 확인해 주세요.');
-        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`login:${found.rows[0].id}:${input.username}`]);
-        const identity = (await client.query(`SELECT id,user_id FROM user_identities WHERE room_id=$1 AND provider='LOGIN_ID'
-          AND provider_subject=$2 AND expires_at>clock_timestamp()`, [found.rows[0].id, input.username])).rows[0];
-        if (registering && identity) throw new ApiError(409, 'USERNAME_TAKEN', '이 방에서 이미 사용하는 아이디예요. 기존 아이디 로그인으로 입장해 주세요.');
-        if (!registering && !identity) throw new ApiError(401, 'INVALID_CREDENTIALS', '이 방에 등록한 아이디를 확인해 주세요.');
-        const current = request.session;
-        const userId = identity?.user_id ?? (current && isSocialAuth(current.method) ? current.userId : randomUUID());
-        if (registering && userId !== request.session?.userId) await client.query('INSERT INTO users(id) VALUES($1)', [userId]);
-        const users = [...new Set([userId, ...(request.session ? [request.session.userId] : [])])].sort();
+        const roomId: string = found.rows[0].id;
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`login:${roomId}:${input.username}`]);
+        const findIdentity = async (): Promise<RoomIdentity | undefined> => (await client.query<RoomIdentity>(
+          "SELECT id,user_id FROM user_identities WHERE room_id=$1 AND provider='LOGIN_ID' AND provider_subject=$2 AND expires_at>clock_timestamp()",
+          [roomId, input.username])).rows[0];
+        const before = await findIdentity();
+        if (registering && before) throw new ApiError(409, 'USERNAME_TAKEN', '이 방에서 이미 사용하는 아이디예요. 다시 입장으로 진행해 주세요.');
+        if (!registering && !before) throw new ApiError(401, 'INVALID_CREDENTIALS', '이 방에 등록한 아이디를 확인해 주세요.');
+        const userId = social?.userId ?? before?.user_id ?? randomUUID();
+        if (registering && !social) await client.query('INSERT INTO users(id) VALUES($1)', [userId]);
+        const users = [...new Set([userId, ...(before ? [before.user_id] : []), ...(current ? [current.userId] : [])])].sort();
         await client.query('SELECT id FROM users WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE', [users]);
-        if (request.session) await sessions.assertActive(client, request.session);
-        const room = await byId(client, found.rows[0].id, true);
+        if (current) await sessions.assertActive(client, current);
+        const room = await byId(client, roomId, true);
+        const identity = await findIdentity();
+        if (identity?.id !== before?.id || identity?.user_id !== before?.user_id) {
+          throw new ApiError(409, 'ROOM_ID_CHANGED', '방 아이디 연결이 변경되었어요. 다시 입장해 주세요.');
+        }
         if (registering) {
           checkOpen(room);
           if (room.participant_auth_level !== 'LENIENT') throw new ApiError(403, 'GOOGLE_REQUIRED', '엄격 방은 소셜 로그인으로 입장해 주세요.');
           const name = (input as z.infer<typeof registerSchema>).nickname;
           await client.query(`INSERT INTO room_participants(id,room_id,user_id,nickname,nickname_key) VALUES($1,$2,$3,$4,$5)`,
             [randomUUID(), room.id, userId, name, nicknameKey(name)]);
-        } else if (isClosed(room) && room.owner_user_id !== userId) throw new ApiError(403, 'OWNER_REQUIRED', '마감 후에는 생성자만 결과를 조회할 수 있어요.');
+        } else if (isClosed(room) && room.owner_user_id !== identity?.user_id) throw new ApiError(403, 'OWNER_REQUIRED', '마감 후에는 생성자만 결과를 조회할 수 있어요.');
         else if (!isClosed(room) && room.participant_auth_level === 'STRICT') throw new ApiError(403, 'GOOGLE_REQUIRED', '엄격 방은 연결된 소셜 계정으로 입장해 주세요.');
+        if (social && identity && identity.user_id !== userId) await connectRoomIdentity(client, room.id, identity, userId);
         const identityId = identity?.id ?? await addLoginId(client, userId, room.id, input.username);
+        await client.query('UPDATE room_participants SET last_seen_at=clock_timestamp() WHERE room_id=$1 AND user_id=$2', [room.id, userId]);
         await client.query('UPDATE user_identities SET last_used_at=clock_timestamp() WHERE id=$1', [identityId]);
-        return { token: await sessions.issue(client, request, userId, 'LOGIN_ID', identityId), roomId: room.id };
+        const token = social ? null : await sessions.issue(client, request, userId, 'LOGIN_ID', identityId);
+        return { token, roomId: room.id };
       });
-      sessions.finish(request, response, result.token);
+      if (result.token) sessions.finish(request, response, result.token);
       response.status(registering ? 201 : 200).json({ roomId: result.roomId, restored: !registering });
     } catch (error) {
       if (isDatabaseError(error, '23505')) throw new ApiError(409, 'NICKNAME_TAKEN', '이 방에서 이미 사용하는 닉네임이에요.');
@@ -161,6 +194,11 @@ export function authRouter(pool: Pool, sessions: Sessions, verifier: GoogleVerif
         const ids = [...new Set([userId, ...(current ? [current.userId] : [])])].sort();
         await client.query('SELECT id FROM users WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE', [ids]);
         if (current) await sessions.assertActive(client, current);
+        // A room ID grants access to one room. Connecting another provider to a social account requires social sign-in.
+        if (linking && current && !isSocialAuth(current.method) && identity?.user_id !== current.userId &&
+          await hasSocialIdentity(client, current.userId)) {
+          throw new ApiError(409, 'ROOM_ID_ALREADY_LINKED', '이미 소셜 계정에 연결된 방이에요. 연결한 소셜 계정으로 로그인해 주세요.');
+        }
         if (linking && identity && current && current.userId !== userId) {
           const conflicts = await client.query(`SELECT 1 FROM room_participants a JOIN room_participants b ON a.room_id=b.room_id WHERE a.user_id=$1 AND b.user_id=$2
             UNION ALL SELECT 1 FROM user_identities a JOIN user_identities b ON a.provider=b.provider

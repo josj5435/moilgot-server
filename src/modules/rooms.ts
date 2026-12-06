@@ -120,7 +120,9 @@ export function roomsRouter(pool: Pool, sessions: Sessions, makeCode = generateI
             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11::timestamptz + interval '7 days',$12,$13) RETURNING *, clock_timestamp() AS now`,
           [id, makeCode(), userId, input.title, input.reason || null, input.anonymityPolicy, input.participantAuthLevel, input.suggestionLimit, input.resultEmail, now, expires, input.voteVisibility, input.candidateReviewRequired]);
           await client.query(`INSERT INTO room_participants (id, room_id, user_id, nickname, nickname_key) VALUES ($1,$2,$3,$4,$5)`, [randomUUID(), id, userId, input.nickname, nicknameKey(input.nickname)]);
-          const token=input.participantAuthLevel==='LENIENT'?await sessions.issue(client,request,userId,'LOGIN_ID',await addLoginId(client,userId,id,input.username!)):null;
+          const identityId = input.participantAuthLevel === 'LENIENT' ? await addLoginId(client, userId, id, input.username!) : null;
+          const token = identityId && !isSocialAuth(current?.method)
+            ? await sessions.issue(client, request, userId, 'LOGIN_ID', identityId) : null;
           return {room:inserted.rows[0] as Room,token};
         });
         const room=result.room;
