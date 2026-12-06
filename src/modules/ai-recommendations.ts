@@ -17,7 +17,9 @@ const regionNames: Record<string, string> = {
   전라남도: '전남', 전라북도: '전북', 전북특별자치도: '전북', 강원도: '강원',
   강원특별자치도: '강원', 제주특별자치도: '제주', 제주도: '제주',
 };
-type Recommendation = { location: Location; recommendationReason: string; source: 'AI' | 'KAKAO' };
+type Recommendation = {
+  location: Location; recommendationReason: string; source: 'AI' | 'KAKAO'; reasonSource: 'AI' | 'KAKAO';
+};
 
 function addressKey(value: string) {
   const [region, ...rest] = value.normalize('NFKC').trim().split(/\s+/u);
@@ -90,7 +92,7 @@ export function aiRecommendationsRouter(pool: Pool, sessions: Sessions, provider
         return { location, recommendationReason: row.recommendationReason };
       }))) {
         if (location?.kakaoPlaceId && !matches.has(location.kakaoPlaceId)) {
-          matches.set(location.kakaoPlaceId, { location, recommendationReason, source: 'AI' });
+          matches.set(location.kakaoPlaceId, { location, recommendationReason, source: 'AI', reasonSource: 'AI' });
         }
       }
       await removeRegistered(pool, room.id, matches);
@@ -103,16 +105,39 @@ export function aiRecommendationsRouter(pool: Pool, sessions: Sessions, provider
         for (const location of locations) {
           const id = location.kakaoPlaceId;
           if (location.placeName && id && !matches.has(id) && !nearby.has(id)) {
-            nearby.set(id, { location, recommendationReason: '', source: 'KAKAO' });
+            const recommendationReason = location.categoryName
+              ? '입력한 지역에서 찾은 장소예요. 카카오맵 분류는 ' + location.categoryName.split('>').map((name) => name.trim()).join(' · ') + '예요.'
+              : '카카오맵에서 입력한 지역으로 검색해 찾은 장소예요.';
+            nearby.set(id, { location, recommendationReason, source: 'KAKAO', reasonSource: 'KAKAO' });
           }
         }
         await removeRegistered(pool, room.id, nearby);
-        for (const [id, suggestion] of nearby) matches.set(id, suggestion);
+        const selected = Array.from(nearby).slice(0, input.count - matches.size);
+        if (selected.length) {
+          const reasons = await recommend({
+            ...input,
+            count: selected.length,
+            places: selected.map(([, { location }]) => ({
+              placeName: location.placeName ?? '',
+              address: location.address,
+              categoryName: location.categoryName,
+            })),
+          }).catch((error: unknown) => {
+            if (!(error instanceof ApiError)) throw error;
+            console.warn('Gemini candidate reasons unavailable', { code: error.code });
+            return [];
+          });
+          const byNumber = new Map(reasons.map((result) => [result.candidateNumber, result.recommendationReason]));
+          for (const [index, [id, suggestion]] of selected.entries()) {
+            const reason = byNumber.get(index + 1);
+            matches.set(id, reason ? { ...suggestion, recommendationReason: reason, reasonSource: 'AI' } : suggestion);
+          }
+        }
       }
       response.json({
-        recommendations: Array.from(matches.values()).slice(0, input.count).map(({ location, recommendationReason, source }) => ({
+        recommendations: Array.from(matches.values()).slice(0, input.count).map(({ location, recommendationReason, source, reasonSource }) => ({
           selection: { ...location, selectionToken: tickets.issue(location, room.id, session.userId) },
-          recommendationReason, source,
+          recommendationReason, source, reasonSource,
         })),
       });
     },

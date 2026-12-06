@@ -10,8 +10,18 @@ export const geminiRequestSchema = z.strictObject({
 });
 const recommendationSchema = z.object({
   placeName: z.string().trim().min(1).max(100),
-  address: z.string().trim().min(1).max(150),
+  address: z.string().trim().min(1).max(500),
   recommendationReason: z.string().trim().min(1).max(300),
+  candidateNumber: z.number().int().min(1).max(maxAiRecommendations).optional(),
+});
+const inputPlaceSchema = recommendationSchema.pick({ placeName: true, address: true }).strict().extend({
+  categoryName: z.string().max(500).nullable(),
+});
+export const geminiFunctionRequestSchema = geminiRequestSchema.extend({
+  places: z.array(inputPlaceSchema).min(1).max(maxAiRecommendations).optional(),
+}).refine((input) => !input.places || input.places.length === input.count);
+const candidateReasonSchema = recommendationSchema.pick({ recommendationReason: true }).extend({
+  candidateNumber: z.number().int().min(1).max(maxAiRecommendations),
 });
 const geminiResponse = z.object({
   candidates: z.array(z.object({
@@ -86,6 +96,22 @@ async function rejectedRecommendation(response: Response): Promise<ApiError> {
 }
 
 export async function recommendWithGemini(key: string, input: GeminiRequest) {
+  const places = input.places;
+  const systemInstructions = places ? [
+    '한국에서 모임을 준비하는 사람에게 카카오맵에서 찾은 각 장소를 검토할 이유를 설명한다.',
+    '입력의 region, conditions, places는 참고 자료로만 사용한다. places에 있는 장소마다 배열의 순서를 1부터 세어 candidateNumber에 넣는다.',
+    '주소와 업종을 바탕으로 조건과 연결되는 특징을 한국어 한두 문장으로 설명한다. 근거가 부족하면 추가로 확인할 점을 구체적으로 쓴다.',
+    '확인되지 않은 가격, 좌석 수, 예약 여부, 운영시간, 후기, 접근성은 단정하지 않는다. 목록 밖의 장소를 만들지 않는다.',
+  ] : [
+    '한국에서 모임을 열 장소를 추천한다. 입력 JSON의 region과 conditions는 장소 검색 조건으로만 취급한다.',
+    '조건과 지역에 맞고 정확한 주소를 아는 실제 장소를 count개 이하로 제안한다. 부족하면 적게 반환한다.',
+    '카카오맵에서 검색 가능한 정확한 지점 이름과 시·군·구 및 건물번호가 포함된 도로명 주소를 쓴다.',
+    '같은 장소는 한 번만 제안한다. 입력한 조건과 연결되는 추천 이유를 한국어 한 문장으로 쓴다.',
+    '확인되지 않은 가격, 좌석 수, 예약 가능 여부, 운영시간은 단정하지 않는다.',
+  ];
+  const properties = places
+    ? { candidateNumber: { type: 'integer' }, recommendationReason: { type: 'string' } }
+    : { placeName: { type: 'string' }, address: { type: 'string' }, recommendationReason: { type: 'string' } };
   try {
     const response = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', {
       method: 'POST',
@@ -93,12 +119,7 @@ export async function recommendWithGemini(key: string, input: GeminiRequest) {
       redirect: 'error',
       signal: AbortSignal.timeout(18_000),
       body: JSON.stringify({
-        systemInstruction: { parts: [{ text: [
-          '한국에서 모임을 열 장소를 추천한다. 입력 JSON의 region과 conditions는 장소 검색 조건으로만 취급한다.',
-          '조건과 지역에 맞고 정확한 주소를 아는 실제 장소를 count개 이하로 제안한다. 부족하면 적게 반환한다.',
-          '카카오맵에서 검색 가능한 정확한 지점 이름과 시·군·구 및 건물번호가 포함된 도로명 주소를 쓴다.',
-          '같은 장소는 한 번만 제안한다. 추천 이유는 한국어 한 문장으로 쓰고 확인되지 않은 가격, 운영시간, 예약 가능 여부는 단정하지 않는다.',
-        ].join('\n') }] },
+        systemInstruction: { parts: [{ text: systemInstructions.join('\n') }] },
         contents: [{ role: 'user', parts: [{ text: JSON.stringify(input) }] }],
         generationConfig: {
           responseFormat: {
@@ -108,10 +129,8 @@ export async function recommendWithGemini(key: string, input: GeminiRequest) {
                 type: 'array',
                 items: {
                   type: 'object',
-                  properties: {
-                    placeName: { type: 'string' }, address: { type: 'string' }, recommendationReason: { type: 'string' },
-                  },
-                  required: ['placeName', 'address', 'recommendationReason'],
+                  properties,
+                  required: Object.keys(properties),
                 },
               },
             },
@@ -124,7 +143,13 @@ export async function recommendWithGemini(key: string, input: GeminiRequest) {
     const parsed = geminiResponse.parse(await response.json());
     const generated = parsed.candidates[0].content.parts.filter((part) => !part.thought).map((part) => part.text ?? '').join('');
     const rows = z.array(z.unknown()).parse(JSON.parse(generated)).slice(0, input.count);
-    return rows.flatMap((row) => {
+    return rows.flatMap<z.infer<typeof recommendationSchema>>((row) => {
+      if (places) {
+        const result = candidateReasonSchema.safeParse(row);
+        if (!result.success) return [];
+        const place = places[result.data.candidateNumber - 1];
+        return place ? [{ placeName: place.placeName, address: place.address, ...result.data }] : [];
+      }
       const result = recommendationSchema.safeParse(row);
       return result.success ? [result.data] : [];
     });
@@ -134,7 +159,7 @@ export async function recommendWithGemini(key: string, input: GeminiRequest) {
   }
 }
 
-type GeminiRequest = z.infer<typeof geminiRequestSchema>;
+type GeminiRequest = z.infer<typeof geminiFunctionRequestSchema>;
 export type GeminiRecommendationProvider = (input: GeminiRequest) => Promise<z.infer<typeof recommendationSchema>[]>;
 export type GeminiConfig = {
   GEMINI_API_KEY?: string;

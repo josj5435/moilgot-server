@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { ApiError, parse } from '../dist/middleware/errors.js';
-import { geminiRequestSchema, recommendWithGemini } from '../dist/modules/gemini.js';
+import { geminiFunctionRequestSchema, recommendWithGemini } from '../dist/modules/gemini.js';
 
 function digest(value) {
   return createHash('sha256').update(value).digest();
@@ -26,7 +26,7 @@ export default async function handler(request, response) {
   }
 
   try {
-    const input = parse(geminiRequestSchema, request.body);
+    const input = parse(geminiFunctionRequestSchema, request.body);
     const recommendations = await recommendWithGemini(key, input);
     return response.status(200).json({ recommendations });
   } catch (error) {
