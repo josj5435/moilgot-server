@@ -29,6 +29,7 @@ const statusCode = z.string().regex(/^[A-Z_]{2,64}$/u);
 const geminiError = z.object({
   error: z.object({
     status: statusCode.optional().catch(undefined),
+    message: z.string().optional(),
     details: z.array(z.unknown()).optional(),
   }),
 });
@@ -37,6 +38,22 @@ const googleErrorInfo = z.object({
   reason: statusCode,
 });
 
+function preconditionError(message: string) {
+  if (/user location is not supported|free tier is not available in your country/iu.test(message)) {
+    return new ApiError(503, 'GEMINI_REGION_UNSUPPORTED',
+      'Gemini가 추천 서버의 접속 지역에서 요청을 허용하지 않았어요. 운영자에게 알려 주세요.');
+  }
+  if (/project.{0,80}must be verified|verify the project/iu.test(message)) {
+    return new ApiError(503, 'GEMINI_PROJECT_VERIFICATION',
+      'AI 추천에 연결하려면 Google AI Studio에서 무료 프로젝트 인증을 완료해 주세요.');
+  }
+  if (/(?:prepay|prepayment|prepaid) credits|billing account|enable billing/iu.test(message)) {
+    return new ApiError(503, 'GEMINI_PROJECT_BILLING', 'Gemini 프로젝트의 결제 또는 사용 등급을 확인해 주세요.');
+  }
+  return new ApiError(503, 'GEMINI_PRECONDITION',
+    'Gemini 프로젝트의 사용 조건을 충족하지 못했어요. 운영자에게 알려 주세요. (FAILED_PRECONDITION)');
+}
+
 async function rejectedRecommendation(response: Response): Promise<ApiError> {
   const parsed = geminiError.safeParse(await response.json().catch(() => null));
   const upstream = parsed.success ? parsed.data.error : undefined;
@@ -44,8 +61,9 @@ async function rejectedRecommendation(response: Response): Promise<ApiError> {
     const info = googleErrorInfo.safeParse(detail);
     return info.success ? [info.data.reason] : [];
   });
+  const precondition = upstream?.status === 'FAILED_PRECONDITION' ? preconditionError(upstream.message ?? '') : undefined;
   console.warn('Gemini place recommendation rejected', {
-    model, httpStatus: response.status, status: upstream?.status, reasons,
+    model, httpStatus: response.status, status: upstream?.status, reasons, precondition: precondition?.code,
   });
 
   if (reasons.includes('FREE_TIER_VERIFICATION_REQUIRED')) {
@@ -60,6 +78,7 @@ async function rejectedRecommendation(response: Response): Promise<ApiError> {
   if (response.status === 402 || reasons.includes('BILLING_DISABLED')) {
     return new ApiError(503, 'GEMINI_PROJECT_BILLING', 'Gemini 프로젝트의 결제 또는 사용 등급을 확인해 주세요.');
   }
+  if (precondition) return precondition;
   if (response.status === 403) {
     return new ApiError(503, 'GEMINI_ACCESS_DENIED', 'Gemini가 프로젝트의 API 접근을 거절했어요. 운영자에게 알려 주세요. (403)');
   }
