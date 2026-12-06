@@ -25,6 +25,52 @@ const geminiResponse = z.object({
     content: z.object({ parts: z.array(z.object({ text: z.string().optional(), thought: z.boolean().optional() })) }),
   })).min(1),
 });
+const statusCode = z.string().regex(/^[A-Z_]{2,64}$/u);
+const geminiError = z.object({
+  error: z.object({
+    status: statusCode.optional().catch(undefined),
+    details: z.array(z.unknown()).optional(),
+  }),
+});
+const googleErrorInfo = z.object({
+  '@type': z.literal('type.googleapis.com/google.rpc.ErrorInfo'),
+  reason: statusCode,
+});
+
+async function rejectedRecommendation(response: Response): Promise<ApiError> {
+  const parsed = geminiError.safeParse(await response.json().catch(() => null));
+  const upstream = parsed.success ? parsed.data.error : undefined;
+  const reasons = (upstream?.details ?? []).flatMap((detail) => {
+    const info = googleErrorInfo.safeParse(detail);
+    return info.success ? [info.data.reason] : [];
+  });
+  console.warn('Gemini place recommendation rejected', {
+    model, httpStatus: response.status, status: upstream?.status, reasons,
+  });
+
+  if (reasons.includes('FREE_TIER_VERIFICATION_REQUIRED')) {
+    return new ApiError(503, 'GEMINI_PROJECT_VERIFICATION', 'AI 추천에 연결하려면 Google AI Studio에서 무료 프로젝트 인증을 완료해 주세요.');
+  }
+  if (response.status === 429) {
+    return new ApiError(429, 'GEMINI_QUOTA_EXCEEDED', 'AI 추천 사용 한도에 도달했어요. 잠시 후 다시 시도해 주세요.');
+  }
+  if (response.status === 401 || reasons.some((reason) => ['API_KEY_INVALID', 'API_KEY_EXPIRED', 'API_KEY_MISSING'].includes(reason))) {
+    return new ApiError(503, 'GEMINI_KEY_REJECTED', 'Gemini가 서버의 API 키를 거절했어요. 운영자에게 알려 주세요.');
+  }
+  if (response.status === 402 || reasons.includes('BILLING_DISABLED')) {
+    return new ApiError(503, 'GEMINI_PROJECT_BILLING', 'Gemini 프로젝트의 결제 또는 사용 등급을 확인해 주세요.');
+  }
+  if (response.status === 403) {
+    return new ApiError(503, 'GEMINI_ACCESS_DENIED', 'Gemini가 프로젝트의 API 접근을 거절했어요. 운영자에게 알려 주세요. (403)');
+  }
+  if (response.status === 404) {
+    return new ApiError(503, 'GEMINI_MODEL_UNAVAILABLE', '이 프로젝트에서 Gemini 추천 모델을 사용할 수 없어요. 운영자에게 알려 주세요. (404)');
+  }
+  if (response.status === 400) {
+    return new ApiError(503, 'GEMINI_REQUEST_REJECTED', 'Gemini가 추천 요청을 처리할 수 없어요. 운영자에게 알려 주세요. (400)');
+  }
+  return new ApiError(503, 'GEMINI_UNAVAILABLE', 'AI 추천 결과를 받지 못했어요. 잠시 후 다시 시도해 주세요.');
+}
 
 async function recommend(key: string, input: z.infer<typeof requestSchema>) {
   try {
@@ -42,31 +88,29 @@ async function recommend(key: string, input: z.infer<typeof requestSchema>) {
         ].join('\n') }] },
         contents: [{ role: 'user', parts: [{ text: JSON.stringify(input) }] }],
         generationConfig: {
-          responseMimeType: 'application/json',
-          responseJsonSchema: {
-            type: 'array', maxItems: input.count,
-            items: {
-              type: 'object',
-              properties: {
-                placeName: { type: 'string' }, address: { type: 'string' }, recommendationReason: { type: 'string' },
+          responseFormat: {
+            text: {
+              mimeType: 'APPLICATION_JSON',
+              schema: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    placeName: { type: 'string' }, address: { type: 'string' }, recommendationReason: { type: 'string' },
+                  },
+                  required: ['placeName', 'address', 'recommendationReason'],
+                },
               },
-              required: ['placeName', 'address', 'recommendationReason'],
             },
           },
           maxOutputTokens: 4096,
         },
       }),
     });
-    if (response.status === 429) {
-      throw new ApiError(429, 'GEMINI_QUOTA_EXCEEDED', 'AI 추천 사용 한도에 도달했어요. 잠시 후 다시 시도해 주세요.');
-    }
-    if ([400, 401, 403, 404].includes(response.status)) {
-      throw new ApiError(503, 'GEMINI_CONFIGURATION', 'AI 추천에 연결할 수 없어요. 운영자에게 알려 주세요.');
-    }
-    if (!response.ok) throw new Error();
+    if (!response.ok) throw await rejectedRecommendation(response);
     const parsed = geminiResponse.parse(await response.json());
     const generated = parsed.candidates[0].content.parts.filter((part) => !part.thought).map((part) => part.text ?? '').join('');
-    const rows = z.array(z.unknown()).max(input.count).parse(JSON.parse(generated));
+    const rows = z.array(z.unknown()).parse(JSON.parse(generated)).slice(0, input.count);
     return rows.flatMap((row) => {
       const result = recommendationSchema.safeParse(row);
       return result.success ? [result.data] : [];
