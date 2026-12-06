@@ -15,7 +15,7 @@ import { deliveryRouter } from './modules/delivery.js';
 import type { MailConfig } from './modules/mail.js';
 import { placesRouter, kakaoProvider, LocationTickets } from './modules/places.js';
 import type { PlacesConfig, PlacesProvider } from './modules/places.js';
-import { transitRouter } from './modules/transit.js';
+import { candidateRoutesRouter } from './modules/candidate-routes.js';
 
 export function createApp(pool: Pool, config: AuthConfig & PlacesConfig & Partial<MailConfig> = defaultAuthConfig, options: { googleVerifier?: GoogleVerifier; supabaseFetch?: typeof fetch; inviteCodeGenerator?: () => string; placesProvider?: PlacesProvider } = {}) {
   const app = express();
@@ -47,7 +47,7 @@ export function createApp(pool: Pool, config: AuthConfig & PlacesConfig & Partia
   const tickets = new LocationTickets(config.LOCATION_TOKEN_SECRET);
   app.use('/api', placesRouter(pool, options.placesProvider ?? kakaoProvider(config.KAKAO_REST_API_KEY ?? ''), tickets, Boolean(config.KAKAO_REST_API_KEY || options.placesProvider)));
   app.use('/api', candidatesRouter(pool, sessions, tickets));
-  app.use('/api', transitRouter(pool, sessions, config.KAKAO_REST_API_KEY ?? ''));
+  app.use('/api', candidateRoutesRouter(pool, sessions, config.KAKAO_REST_API_KEY ?? ''));
   app.use('/api', votesRouter(pool, sessions));
   app.use('/api', resultsRouter(pool));
   app.use('/api', deliveryRouter(pool, sessions, config));
