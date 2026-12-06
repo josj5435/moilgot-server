@@ -5,7 +5,11 @@ import type { Pool, PoolClient } from 'pg';
 import type { Environment } from '../config/env.js';
 import { ApiError } from '../middleware/errors.js';
 
-export type AuthMethod = 'GUEST_LEGACY' | 'LOGIN_ID' | 'GOOGLE';
+export type SocialAuthMethod = 'GOOGLE' | 'NAVER';
+export type AuthMethod = 'GUEST_LEGACY' | 'LOGIN_ID' | SocialAuthMethod;
+export function isSocialAuth(method: AuthMethod | undefined): method is SocialAuthMethod {
+  return method === 'GOOGLE' || method === 'NAVER';
+}
 export type Session = { id: string; userId: string; method: AuthMethod; identityId: string | null; roomId: string | null };
 export type SessionToken = { value: string; maxAge: number };
 declare global { namespace Express { interface Request { session?: Session; } } }

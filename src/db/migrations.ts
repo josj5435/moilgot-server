@@ -7,6 +7,18 @@ import { migrationsDirectory } from '../config/env.js';
 type Migration = { name: string; sql: string; checksum: string };
 type AppliedMigration = { name: string; checksum: string };
 export type SchemaState = { status: 'current' | 'pending'; version: string | null; pending: string[] };
+const naverAuthMigration = '005_naver_auth.sql';
+
+// Naver is the only feature that needs this additive migration. Deploy the API and result worker before applying it.
+export function isRuntimeSchemaReady(schema: SchemaState) {
+  return schema.pending.every((name) => name === naverAuthMigration);
+}
+
+export async function hasNaverAuthSchema(pool: Pool) {
+  const { rows } = await pool.query<{ ready: boolean }>(
+    'SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name=$1) AS ready', [naverAuthMigration]);
+  return rows[0]?.ready === true;
+}
 
 async function readMigrations(directory: string): Promise<Migration[]> {
   const names = (await readdir(directory)).filter((name) => /^\d{3}_[a-z0-9_]+\.sql$/.test(name)).sort();

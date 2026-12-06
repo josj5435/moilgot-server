@@ -6,10 +6,12 @@ import { OAuth2Client } from 'google-auth-library';
 import { z } from 'zod';
 import { withTransaction } from '../db/pool.js';
 import { ApiError, isDatabaseError, parse } from '../middleware/errors.js';
-import { Sessions, googleNonce, requireSession, rateLimit, checkRoomSession } from './sessions.js';
+import { hasNaverAuthSchema } from '../db/migrations.js';
+import { Sessions, googleNonce, isSocialAuth, requireSession, rateLimit, checkRoomSession } from './sessions.js';
+import type { SocialAuthMethod } from './sessions.js';
 import { byId, checkOpen, isClosed } from './rooms.js';
 import { addLoginId, usernameSchema, nicknameSchema, nicknameKey } from './identities.js';
-import { supabaseAuthConfig, verifiedGoogleSubject } from './supabase.js';
+import { supabaseAuthConfig, verifiedSocialSubject } from './supabase.js';
 
 export type GoogleClaims = { sub: string; nonce?: string };
 export type GoogleVerifier = (credential: string, clientId: string) => Promise<GoogleClaims>;
@@ -23,12 +25,14 @@ const verifyGoogle: GoogleVerifier = async (credential, clientId) => {
 const loginSchema = z.strictObject({ code: z.string().regex(/^[A-Z0-9]{5}$/), username: usernameSchema });
 const registerSchema = loginSchema.extend({ nickname: nicknameSchema });
 const credentialSchema = z.strictObject({ credential: z.string().min(1).max(12000) });
+const supabaseLoginSchema = z.strictObject({ provider: z.enum(['google', 'custom:naver']).default('google') });
 
 export function authRouter(pool: Pool, sessions: Sessions, verifier: GoogleVerifier = verifyGoogle, supabaseFetch: typeof fetch = fetch) {
   const router = Router();
   const supabase = supabaseAuthConfig(sessions.config);
-  router.get('/auth/config', (_request, response) => response.json({
+  router.get('/auth/config', async (_request, response) => response.json({
     googleClientId: supabase ? null : sessions.config.GOOGLE_CLIENT_ID || null, supabase,
+    naverEnabled: Boolean(supabase) && await hasNaverAuthSchema(pool),
   }));
   router.get('/auth/csrf', (request, response) => {
     const token = sessions.csrf(request, response);
@@ -41,11 +45,11 @@ export function authRouter(pool: Pool, sessions: Sessions, verifier: GoogleVerif
       AND (expires_at IS NULL OR expires_at>clock_timestamp())`, [s.userId])).rows;
     response.json({ user: { id: s.userId, authMethod: s.method, roomId: s.roomId,
       username: rows.find(i => i.id === s.identityId && i.provider === 'LOGIN_ID')?.provider_subject ?? null,
-      hasGoogle: rows.some(i => i.provider === 'GOOGLE') } });
+      hasGoogle: rows.some(i => i.provider === 'GOOGLE'), hasNaver: rows.some(i => i.provider === 'NAVER') } });
   });
   router.get('/me/rooms', async (request, response) => {
     const s = requireSession(request);
-    if (s.method !== 'GOOGLE') throw new ApiError(403, 'GOOGLE_REQUIRED', '내 모임 보기는 구글 로그인으로 이용해 주세요.');
+    if (!isSocialAuth(s.method)) throw new ApiError(403, 'GOOGLE_REQUIRED', '내 모임 보기는 소셜 로그인으로 이용해 주세요.');
     const rows = (await pool.query(`SELECT r.id,r.title,r.expires_at,r.retention_expires_at,
       CASE WHEN r.status='CLOSED' OR r.expires_at<=clock_timestamp() THEN 'CLOSED' ELSE 'OPEN' END AS status,
       CASE WHEN r.owner_user_id=$1 THEN 'OWNER' ELSE 'PARTICIPANT' END AS role
@@ -86,7 +90,8 @@ export function authRouter(pool: Pool, sessions: Sessions, verifier: GoogleVerif
           AND provider_subject=$2 AND expires_at>clock_timestamp()`, [found.rows[0].id, input.username])).rows[0];
         if (registering && identity) throw new ApiError(409, 'USERNAME_TAKEN', '이 방에서 이미 사용하는 아이디예요. 기존 아이디 로그인으로 입장해 주세요.');
         if (!registering && !identity) throw new ApiError(401, 'INVALID_CREDENTIALS', '이 방에 등록한 아이디를 확인해 주세요.');
-        const userId = identity?.user_id ?? (request.session?.method === 'GOOGLE' ? request.session.userId : randomUUID());
+        const current = request.session;
+        const userId = identity?.user_id ?? (current && isSocialAuth(current.method) ? current.userId : randomUUID());
         if (registering && userId !== request.session?.userId) await client.query('INSERT INTO users(id) VALUES($1)', [userId]);
         const users = [...new Set([userId, ...(request.session ? [request.session.userId] : [])])].sort();
         await client.query('SELECT id FROM users WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE', [users]);
@@ -94,12 +99,12 @@ export function authRouter(pool: Pool, sessions: Sessions, verifier: GoogleVerif
         const room = await byId(client, found.rows[0].id, true);
         if (registering) {
           checkOpen(room);
-          if (room.participant_auth_level !== 'LENIENT') throw new ApiError(403, 'GOOGLE_REQUIRED', '엄격 방은 구글 로그인으로 입장해 주세요.');
+          if (room.participant_auth_level !== 'LENIENT') throw new ApiError(403, 'GOOGLE_REQUIRED', '엄격 방은 소셜 로그인으로 입장해 주세요.');
           const name = (input as z.infer<typeof registerSchema>).nickname;
           await client.query(`INSERT INTO room_participants(id,room_id,user_id,nickname,nickname_key) VALUES($1,$2,$3,$4,$5)`,
             [randomUUID(), room.id, userId, name, nicknameKey(name)]);
         } else if (isClosed(room) && room.owner_user_id !== userId) throw new ApiError(403, 'OWNER_REQUIRED', '마감 후에는 생성자만 결과를 조회할 수 있어요.');
-        else if (!isClosed(room) && room.participant_auth_level === 'STRICT') throw new ApiError(403, 'GOOGLE_REQUIRED', '엄격 방은 연결된 구글 계정으로 입장해 주세요.');
+        else if (!isClosed(room) && room.participant_auth_level === 'STRICT') throw new ApiError(403, 'GOOGLE_REQUIRED', '엄격 방은 연결된 소셜 계정으로 입장해 주세요.');
         const identityId = identity?.id ?? await addLoginId(client, userId, room.id, input.username);
         await client.query('UPDATE user_identities SET last_used_at=clock_timestamp() WHERE id=$1', [identityId]);
         return { token: await sessions.issue(client, request, userId, 'LOGIN_ID', identityId), roomId: room.id };
@@ -119,7 +124,7 @@ export function authRouter(pool: Pool, sessions: Sessions, verifier: GoogleVerif
         await client.query('SELECT id FROM users WHERE id=$1 FOR UPDATE', [current.userId]);
         await sessions.assertActive(client, current); checkRoomSession(current, id);
         const room = await byId(client, id, true);
-        if (room.participant_auth_level !== 'LENIENT') throw new ApiError(403, 'GOOGLE_REQUIRED', '엄격 방은 구글 계정을 연결해 주세요.');
+        if (room.participant_auth_level !== 'LENIENT') throw new ApiError(403, 'GOOGLE_REQUIRED', '엄격 방은 소셜 계정을 연결해 주세요.');
         const member = await client.query('SELECT id FROM room_participants WHERE room_id=$1 AND user_id=$2', [id, current.userId]);
         if (!member.rowCount) throw new ApiError(403, 'PARTICIPANT_REQUIRED', '기존 참여 정보가 있는 방에만 아이디를 연결할 수 있어요.');
         if (isClosed(room) && room.owner_user_id !== current.userId) throw new ApiError(403, 'OWNER_REQUIRED', '마감 후에는 생성자만 입장할 수 있어요.');
@@ -140,14 +145,17 @@ export function authRouter(pool: Pool, sessions: Sessions, verifier: GoogleVerif
       throw error;
     }
   });
-  async function signIn(request: Request, response: Response, verifySubject: () => Promise<string>) {
+  async function signIn(request: Request, response: Response, provider: SocialAuthMethod, verifySubject: () => Promise<string>) {
     const linking = request.path.endsWith('/link'), current = linking ? requireSession(request, true) : request.session;
-    if (!linking && current?.method === 'GUEST_LEGACY') throw new ApiError(409, 'LEGACY_ID_REQUIRED', '기록을 유지하려면 구글 계정을 연결하거나 방별 아이디를 먼저 연결해 주세요.');
+    if (!linking && current?.method === 'GUEST_LEGACY') throw new ApiError(409, 'LEGACY_ID_REQUIRED', '기록을 유지하려면 소셜 계정을 연결하거나 방별 아이디를 먼저 연결해 주세요.');
     const subject = await verifySubject();
+    const linkConflict = () => new ApiError(409, `${provider}_LINK_CONFLICT`,
+      '같은 방의 참여 기록이나 이미 연결된 계정이 있어요. 기존 계정으로 입장해 주세요.');
     try {
       const token = await withTransaction(pool, async client => {
-        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`google:${subject}`]);
-        let identity = (await client.query(`SELECT id,user_id FROM user_identities WHERE provider='GOOGLE' AND provider_subject=$1`, [subject])).rows[0] as { id: string; user_id: string } | undefined;
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`${provider.toLowerCase()}:${subject}`]);
+        let identity = (await client.query<{ id: string; user_id: string }>(
+          'SELECT id,user_id FROM user_identities WHERE provider=$1 AND provider_subject=$2', [provider, subject])).rows[0];
         const userId = identity?.user_id ?? (linking && current ? current.userId : randomUUID());
         if (!identity && userId !== current?.userId) await client.query('INSERT INTO users(id) VALUES($1)', [userId]);
         const ids = [...new Set([userId, ...(current ? [current.userId] : [])])].sort();
@@ -155,8 +163,9 @@ export function authRouter(pool: Pool, sessions: Sessions, verifier: GoogleVerif
         if (current) await sessions.assertActive(client, current);
         if (linking && identity && current && current.userId !== userId) {
           const conflicts = await client.query(`SELECT 1 FROM room_participants a JOIN room_participants b ON a.room_id=b.room_id WHERE a.user_id=$1 AND b.user_id=$2
-            UNION ALL SELECT 1 FROM user_identities WHERE user_id=$1 AND provider='GOOGLE'`, [current.userId, userId]);
-          if (conflicts.rowCount) throw new ApiError(409, 'GOOGLE_LINK_CONFLICT', '같은 방의 참여 기록 또는 다른 구글 연결이 있어요. 기록은 자동으로 합치지 않습니다.');
+            UNION ALL SELECT 1 FROM user_identities a JOIN user_identities b ON a.provider=b.provider
+            WHERE a.user_id=$1 AND b.user_id=$2 AND a.provider IN ('GOOGLE', 'NAVER')`, [current.userId, userId]);
+          if (conflicts.rowCount) throw linkConflict();
           await client.query('UPDATE sessions SET revoked_at=clock_timestamp() WHERE user_id=$1', [current.userId]);
           await client.query('UPDATE room_participants SET user_id=$1 WHERE user_id=$2', [userId, current.userId]);
           await client.query('UPDATE rooms SET owner_user_id=$1 WHERE owner_user_id=$2', [userId, current.userId]);
@@ -165,21 +174,22 @@ export function authRouter(pool: Pool, sessions: Sessions, verifier: GoogleVerif
         }
         if (!identity) {
           identity = { id: randomUUID(), user_id: userId };
-          await client.query(`INSERT INTO user_identities(id,user_id,provider,provider_subject) VALUES($1,$2,'GOOGLE',$3)`, [identity.id, userId, subject]);
+          await client.query('INSERT INTO user_identities(id,user_id,provider,provider_subject) VALUES($1,$2,$3,$4)',
+            [identity.id, userId, provider, subject]);
         }
         await client.query('UPDATE user_identities SET last_used_at=clock_timestamp() WHERE id=$1', [identity.id]);
-        return sessions.issue(client, request, userId, 'GOOGLE', identity.id);
+        return sessions.issue(client, request, userId, provider, identity.id);
       });
       sessions.finish(request, response, token); response.json({ ok: true });
     } catch (error) {
-      if (isDatabaseError(error, '23505')) throw new ApiError(409, 'GOOGLE_LINK_CONFLICT', '구글 계정 또는 방별 아이디 연결이 충돌했어요. 기존 계정으로 입장해 주세요.');
+      if (isDatabaseError(error, '23505')) throw linkConflict();
       throw error;
     }
   }
   router.post(['/auth/google', '/auth/google/link'], async (request, response) => {
     const input = parse(credentialSchema, request.body);
     if (supabase || !sessions.config.GOOGLE_CLIENT_ID) throw new ApiError(503, 'GOOGLE_NOT_CONFIGURED', '이 환경에서는 구글 직접 로그인을 사용할 수 없어요.');
-    await signIn(request, response, async () => {
+    await signIn(request, response, 'GOOGLE', async () => {
       let claims: GoogleClaims;
       try { claims = await verifier(input.credential, sessions.config.GOOGLE_CLIENT_ID); }
       catch { throw new ApiError(401, 'GOOGLE_TOKEN_INVALID', '구글 인증을 확인하지 못했어요. 다시 로그인해 주세요.'); }
@@ -190,7 +200,13 @@ export function authRouter(pool: Pool, sessions: Sessions, verifier: GoogleVerif
   });
   router.post(['/auth/supabase', '/auth/supabase/link'], async (request, response) => {
     if (!supabase) throw new ApiError(503, 'SUPABASE_NOT_CONFIGURED', '이 환경에서는 Supabase 로그인을 사용할 수 없어요.');
-    await signIn(request, response, () => verifiedGoogleSubject(supabase, request.get('authorization') ?? '', supabaseFetch));
+    const { provider } = parse(supabaseLoginSchema, request.body ?? {});
+    const method = provider === 'custom:naver' ? 'NAVER' : 'GOOGLE';
+    if (method === 'NAVER' && !await hasNaverAuthSchema(pool)) {
+      throw new ApiError(503, 'NAVER_NOT_READY', '네이버 로그인을 준비하고 있어요.');
+    }
+    await signIn(request, response, method,
+      () => verifiedSocialSubject(supabase, provider, request.get('authorization') ?? '', supabaseFetch));
   });
   return router;
 }

@@ -1,5 +1,5 @@
 import type { Pool } from 'pg';
-import { getSchemaState } from '../db/migrations.js';
+import { getSchemaState, isRuntimeSchemaReady } from '../db/migrations.js';
 import { processMailJobs, smtpSender } from './mail.js';
 import type { MailConfig } from './mail.js';
 import { cleanupExpiredRooms, cleanupOrphanGuests, finalizeDueRooms } from './results.js';
@@ -8,7 +8,7 @@ const ROOM_BATCH_SIZE = 25;
 
 export async function checkResultDatabase(pool: Pool) {
   await pool.query('SELECT 1');
-  if ((await getSchemaState(pool)).status !== 'current') throw new Error('Pending database migrations.');
+  if (!isRuntimeSchemaReady(await getSchemaState(pool))) throw new Error('Pending database migrations.');
 }
 
 export async function maintainResults(pool: Pool, continueWorking: () => boolean = () => false) {

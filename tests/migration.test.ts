@@ -6,7 +6,7 @@ import path from 'node:path';
 import pg from 'pg';
 import { loadEnvironment, migrationsDirectory, projectRoot } from '../src/config/env.js';
 import { createPool, poolConfiguration } from '../src/db/pool.js';
-import { runMigrations } from '../src/db/migrations.js';
+import { getSchemaState, hasNaverAuthSchema, isRuntimeSchemaReady, runMigrations } from '../src/db/migrations.js';
 
 test('upgrading the original populated schema preserves room, participant, candidate, vote and Google records', async () => {
   const env = loadEnvironment(); if (env.NODE_ENV === 'production') throw new Error('Tests cannot run in production.');
@@ -39,7 +39,18 @@ test('upgrading the original populated schema preserves room, participant, candi
         ($5,$6,'GUEST',NULL,$7,CURRENT_TIMESTAMP+interval '30 days'),
         ($8,$9,'GOOGLE',$10,$11,CURRENT_TIMESTAMP+interval '30 days')`,
     [randomUUID(), owner, localIdentity, 'b'.repeat(64), randomUUID(), guest, 'c'.repeat(64), randomUUID(), googleUser, googleIdentity, 'd'.repeat(64)]);
-    assert.deepEqual(await runMigrations(pool), ['002_room_login_ids.sql', '003_vote_visibility.sql', '004_candidate_review.sql']);
+    const earlierMigrations = ['002_room_login_ids.sql', '003_vote_visibility.sql', '004_candidate_review.sql'];
+    assert.equal(isRuntimeSchemaReady(await getSchemaState(pool)), false);
+    for (const name of earlierMigrations) {
+      await writeFile(path.join(directory, name), await readFile(path.join(migrationsDirectory, name)));
+    }
+    assert.deepEqual(await runMigrations(pool, directory), earlierMigrations);
+    const beforeNaver = await getSchemaState(pool);
+    assert.deepEqual(beforeNaver.pending, ['005_naver_auth.sql']);
+    assert.equal(isRuntimeSchemaReady(beforeNaver), true);
+    assert.equal(await hasNaverAuthSchema(pool), false);
+    assert.deepEqual(await runMigrations(pool), ['005_naver_auth.sql']);
+    assert.equal(await hasNaverAuthSchema(pool), true);
     assert.deepEqual((await pool.query('SELECT candidate_review_required FROM rooms')).rows, [
       { candidate_review_required: false }, { candidate_review_required: false },
     ]);

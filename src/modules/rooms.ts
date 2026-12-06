@@ -5,7 +5,7 @@ import { randomInt, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { withTransaction } from '../db/pool.js';
 import { ApiError, isDatabaseError, parse } from '../middleware/errors.js';
-import { Sessions, requireAccount, requireSession, rateLimit, checkRoomSession } from './sessions.js';
+import { Sessions, requireAccount, requireSession, rateLimit, checkRoomSession, isSocialAuth } from './sessions.js';
 import { usernameSchema, addLoginId } from './identities.js';
 
 const nickname = z.string().transform((value) => value.normalize('NFKC').trim().replace(/\s+/gu, ' '))
@@ -47,8 +47,8 @@ export function checkOpen(room: Room) {
 }
 export function checkStrict(room: Room, request: Request) {
   checkRoomSession(requireSession(request),room.id);
-  if (room.participant_auth_level === 'STRICT' && request.session?.method !== 'GOOGLE') {
-    throw new ApiError(403, 'GOOGLE_REQUIRED', '엄격 모임방은 구글 로그인 후 참여할 수 있어요.');
+  if (room.participant_auth_level === 'STRICT' && !isSocialAuth(request.session?.method)) {
+    throw new ApiError(403, 'GOOGLE_REQUIRED', '엄격 모임방은 소셜 로그인 후 참여할 수 있어요.');
   }
 }
 function publicRoom(room: Room) {
@@ -92,22 +92,24 @@ export function roomsRouter(pool: Pool, sessions: Sessions, makeCode = generateI
     const usable=request.session && request.session.method!=='GUEST_LEGACY' && (request.session.method!=='LOGIN_ID'||request.session.roomId===room.id);
     const owner = usable && request.session!.userId === room.owner_user_id;
     const member = usable && !closed ? (await pool.query('SELECT nickname FROM room_participants WHERE room_id = $1 AND user_id = $2', [room.id, request.session!.userId])).rows[0] : undefined;
+    const requiresSocialLogin = !closed && room.participant_auth_level === 'STRICT' && !isSocialAuth(request.session?.method);
     response.json({ code: room.invite_code, status: closed ? 'CLOSED' : 'OPEN',
       participantAuthLevel:room.participant_auth_level,
       ...(!closed ? { title: room.title, expiresAt: room.expires_at.toISOString(), nickname: member?.nickname ?? null } : {}),
       roomId: (!closed && member) || owner ? room.id : null, isOwner: Boolean(owner),
-      requiresGoogle: !closed && room.participant_auth_level === 'STRICT' && request.session?.method !== 'GOOGLE' });
+      requiresSocialLogin, requiresGoogle: requiresSocialLogin });
   });
   router.post('/rooms', sessions.protect, rateLimit(30, 60000), async (request, response) => {
     const input = parse(createSchema, request.body);
     if(request.session?.method==='GUEST_LEGACY') throw new ApiError(409,'LEGACY_ID_REQUIRED','먼저 기존 방의 아이디를 연결해 주세요.');
-    if(input.participantAuthLevel==='STRICT' && request.session?.method!=='GOOGLE') throw new ApiError(403,'GOOGLE_REQUIRED','엄격 방의 생성자도 구글 로그인으로 참여해야 해요.');
+    if(input.participantAuthLevel==='STRICT' && !isSocialAuth(request.session?.method)) throw new ApiError(403,'GOOGLE_REQUIRED','엄격 방의 생성자도 소셜 로그인으로 참여해야 해요.');
     if(input.participantAuthLevel==='LENIENT' && !input.username) throw new ApiError(400,'USERNAME_REQUIRED','이 방에서 사용할 아이디를 입력해 주세요.');
     for (let attempt = 0; attempt < 8; attempt += 1) {
       try {
         const result = await withTransaction(pool, async (client) => {
           if(request.session) await sessions.lockForMutation(client, request);
-          const userId=request.session?.method==='GOOGLE'?request.session.userId:randomUUID();
+          const current = request.session;
+          const userId = current && isSocialAuth(current.method) ? current.userId : randomUUID();
           if(userId!==request.session?.userId) await client.query('INSERT INTO users(id) VALUES($1)',[userId]);
           const now: Date = (await client.query('SELECT clock_timestamp() AS now')).rows[0].now;
           const expires = input.expiresAt ? new Date(input.expiresAt) : new Date(now.getTime() + 3 * 86400000);
@@ -179,7 +181,7 @@ export function roomsRouter(pool: Pool, sessions: Sessions, makeCode = generateI
     response.json({ nickname: member?.nickname ?? null, role: owner ? 'OWNER' : 'PARTICIPANT', currentCandidateCount: count,
       username:loginId?.provider_subject??null,
       remainingSuggestions: Math.max(0, room.suggestion_limit - count),
-      canContribute: !isClosed(room) && (room.participant_auth_level === 'LENIENT' || request.session?.method === 'GOOGLE') });
+      canContribute: !isClosed(room) && (room.participant_auth_level === 'LENIENT' || isSocialAuth(request.session?.method)) });
   });
   router.get('/rooms/:roomId/settings', async (request, response) => {
     const { room } = await access(pool, request, true);

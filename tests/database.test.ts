@@ -173,7 +173,7 @@ test('health reports actual database and migration state, and unknown API routes
   const health = await request(app).get('/api/health').expect(200);
   assert.equal(health.body.status, 'ready');
   assert.equal(health.body.database, 'connected');
-  assert.equal(health.body.schema.version, '004_candidate_review.sql');
+  assert.equal(health.body.schema.version, '005_naver_auth.sql');
   await request(app).get('/api/does-not-exist').expect('Content-Type', /json/).expect(404);
   await request(app).post('/api/does-not-exist').set('Content-Type', 'application/json').send('{broken').expect(400);
 });

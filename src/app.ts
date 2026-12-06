@@ -1,7 +1,7 @@
 import express from 'express';
 import type { ErrorRequestHandler } from 'express';
 import type { Pool } from 'pg';
-import { getSchemaState } from './db/migrations.js';
+import { getSchemaState, isRuntimeSchemaReady } from './db/migrations.js';
 import { ApiError } from './middleware/errors.js';
 import { Sessions, defaultAuthConfig } from './modules/sessions.js';
 import type { AuthConfig } from './modules/sessions.js';
@@ -31,8 +31,9 @@ export function createApp(pool: Pool, config: AuthConfig & PlacesConfig & Partia
     try {
       await pool.query('SELECT 1');
       const schema = await getSchemaState(pool);
-      response.status(schema.status === 'current' ? 200 : 503).json({
-        status: schema.status === 'current' ? 'ready' : 'unavailable',
+      const ready = isRuntimeSchemaReady(schema);
+      response.status(ready ? 200 : 503).json({
+        status: ready ? 'ready' : 'unavailable',
         api: 'ok', database: 'connected', schema, serverTime: new Date().toISOString(),
       });
     } catch {

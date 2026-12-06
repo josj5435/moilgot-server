@@ -132,6 +132,61 @@ test('Supabase verifies the bearer with the configured project and restores the 
   assert.equal((await mutate(browser, 'delete', '/sessions/current')).status, 200);
   assert.equal((await browser.get('/api/me').expect(200)).body.user, null);
 });
+test('Naver login restores strict room access and can link to an existing Google account', async () => {
+  const subject = '987654321098765432109';
+  const identities = new Map([
+    ['Bearer naver.owner.token', { provider: 'custom:naver', subject }],
+    ['Bearer naver.member.token', { provider: 'custom:naver', subject: 'naver-pairwise-subject' }],
+    ['Bearer google.owner.token', { provider: 'google', subject }],
+  ]);
+  const app = createApp(pool, {
+    NODE_ENV: 'test', APP_BASE_URL: origin, GOOGLE_CLIENT_ID: '',
+    SUPABASE_URL: 'https://test-project.supabase.co', SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_test',
+  }, {
+    supabaseFetch: async (_input, init) => {
+      const account = identities.get(new Headers(init?.headers).get('authorization') ?? '');
+      if (!account) return new Response(null, { status: 401 });
+      const id = randomUUID();
+      return Response.json({
+        id, app_metadata: { provider: account.provider, providers: [account.provider] },
+        identities: [{ user_id: id, provider: account.provider, identity_data: { sub: account.subject } }],
+      });
+    },
+  });
+  async function login(agent: Agent, token: string, provider: 'google' | 'custom:naver', link = false) {
+    const csrf = await agent.get('/api/auth/csrf').expect(200);
+    return agent.post(`/api/auth/supabase${link ? '/link' : ''}`)
+      .set('Origin', origin).set('X-CSRF-Token', csrf.body.token)
+      .set('Authorization', `Bearer ${token}`).send({ provider });
+  }
+  const naver = request.agent(app), google = request.agent(app), member = request.agent(app);
+  assert.equal((await naver.get('/api/auth/config').expect(200)).body.naverEnabled, true);
+  assert.equal((await login(naver, 'google.owner.token', 'custom:naver')).status, 401);
+  assert.equal((await login(naver, 'naver.owner.token', 'custom:naver')).status, 200);
+  const naverUser = (await naver.get('/api/me').expect(200)).body.user;
+  assert.equal(naverUser.authMethod, 'NAVER');
+  const created = await room(naver, { participantAuthLevel: 'STRICT' });
+  assert.equal((await member.get(`/api/invites/${created.inviteCode}`).expect(200)).body.requiresSocialLogin, true);
+  assert.equal((await login(member, 'naver.member.token', 'custom:naver')).status, 200);
+  assert.equal((await mutate(member, 'post', '/rooms/join', { code: created.inviteCode, nickname: '네이버참여자' })).status, 200);
+  const returningMember = request.agent(app);
+  assert.equal((await login(returningMember, 'naver.member.token', 'custom:naver')).status, 200);
+  assert.equal((await mutate(returningMember, 'post', '/rooms/join', { code: created.inviteCode })).body.nickname, '네이버참여자');
+  assert((await returningMember.get('/api/me/rooms').expect(200)).body.rooms.some((item: { id: string }) => item.id === created.id));
+
+  assert.equal((await login(google, 'google.owner.token', 'google')).status, 200);
+  assert.notEqual((await google.get('/api/me').expect(200)).body.user.id, naverUser.id);
+  assert.equal((await login(naver, 'google.owner.token', 'google', true)).status, 200);
+  const linked = (await naver.get('/api/me').expect(200)).body.user;
+  assert.equal(linked.hasGoogle, true);
+  assert.equal(linked.hasNaver, true);
+  const returningOwner = request.agent(app);
+  assert.equal((await login(returningOwner, 'naver.owner.token', 'custom:naver')).status, 200);
+  assert.equal((await returningOwner.get('/api/me').expect(200)).body.user.id, linked.id);
+  await returningOwner.get(`/api/rooms/${created.id}/settings`).expect(200);
+  await google.get(`/api/rooms/${created.id}/settings`).expect(200);
+});
+
 test('room creation issues a passwordless scoped ID with trusted email and privacy-safe defaults', async () => {
   const owner = request.agent(application()), created = await room(owner);
   assert.match(created.inviteCode, /^[A-Z0-9]{5}$/);

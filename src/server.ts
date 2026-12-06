@@ -1,7 +1,7 @@
 import { createApp } from './app.js';
 import { loadEnvironment, ConfigurationError } from './config/env.js';
 import { createPool } from './db/pool.js';
-import { getSchemaState } from './db/migrations.js';
+import { getSchemaState, isRuntimeSchemaReady } from './db/migrations.js';
 
 const databaseFileHints = new Map([
   ['ENOENT', 'Check that DB_SSL_CA_FILE and the migration files exist inside the running service.'],
@@ -45,7 +45,7 @@ async function main() {
     await pool.query('SELECT 1');
     stage = 'checking the PostgreSQL schema';
     const schema = await getSchemaState(pool);
-    if (schema.status !== 'current') {
+    if (!isRuntimeSchemaReady(schema)) {
       console.error('API startup failed because the database configured by DATABASE_URL has pending migrations.');
       process.exitCode = 1;
       startupPool = undefined;
