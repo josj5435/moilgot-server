@@ -10,8 +10,11 @@ export type Location = {
   source: 'KAKAO' | 'MANUAL'; address: string; latitude: number; longitude: number;
   placeName: string | null; kakaoPlaceId: string | null; categoryName: string | null;
 };
-export type SearchInput = { query: string; page: number; latitude?: number; longitude?: number; exactAddress?: boolean };
-export type SearchResult = { locations: Location[]; isEnd: boolean };
+export type SearchInput = {
+  query: string; page: number; latitude?: number; longitude?: number; exactAddress?: boolean;
+  radius?: number; includeParcelAddresses?: boolean;
+};
+export type SearchResult = { locations: Location[]; isEnd: boolean; parcelAddresses?: Map<string, string> };
 export type PlacesProvider = (kind: 'place' | 'address', input: SearchInput) => Promise<SearchResult>;
 export type PlacesConfig = { KAKAO_REST_API_KEY?: string; LOCATION_TOKEN_SECRET?: string };
 const locationSchema = z.strictObject({
@@ -46,6 +49,10 @@ export function kakaoProvider(key: string, fetcher: typeof fetch = fetch): Place
     if (exactAddress) url.searchParams.set('analyze_type', 'exact');
     if (kind === 'place' && input.latitude !== undefined && input.longitude !== undefined) {
       url.searchParams.set('x', String(input.longitude)); url.searchParams.set('y', String(input.latitude));
+      if (input.radius !== undefined) {
+        url.searchParams.set('radius', String(input.radius));
+        url.searchParams.set('sort', 'distance');
+      }
     }
     try {
       const response = await fetcher(url, { headers: { Authorization: `KakaoAK ${key}` }, signal: AbortSignal.timeout(8000) });
@@ -58,7 +65,11 @@ export function kakaoProvider(key: string, fetcher: typeof fetch = fetch): Place
         latitude: row.y, longitude: row.x, placeName: kind === 'place' ? row.place_name || null : null,
         kakaoPlaceId: kind === 'place' ? row.id ?? null : null, categoryName: kind === 'place' ? row.category_name || null : null,
       }));
-      return { locations, isEnd: data.meta.is_end };
+      const result: SearchResult = { locations, isEnd: data.meta.is_end };
+      if (kind === 'place' && input.includeParcelAddresses) {
+        result.parcelAddresses = new Map(documents.flatMap((row) => row.id && row.address_name ? [[row.id, row.address_name]] : []));
+      }
+      return result;
     } catch (error) {
       if (error instanceof ApiError) throw error;
       if (error instanceof Error && error.name === 'TimeoutError') throw new ApiError(503, 'KAKAO_TIMEOUT', '장소 검색 응답이 늦어지고 있어요. 잠시 후 다시 검색해 주세요.');

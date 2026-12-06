@@ -17,11 +17,41 @@ const regionNames: Record<string, string> = {
   전라남도: '전남', 전라북도: '전북', 전북특별자치도: '전북', 강원도: '강원',
   강원특별자치도: '강원', 제주특별자치도: '제주', 제주도: '제주',
 };
+type Recommendation = { location: Location; recommendationReason: string; source: 'AI' | 'KAKAO' };
 
 function addressKey(value: string) {
   const [region, ...rest] = value.normalize('NFKC').trim().split(/\s+/u);
   return [regionNames[region] ?? region.replace(/(?:특별자치시|특별시|광역시)$/u, ''), ...rest]
     .join('').replace(/[,()]/gu, '').toLowerCase();
+}
+
+async function removeRegistered(pool: Pool, roomId: string, matches: Map<string, Recommendation>) {
+  if (!matches.size) return;
+  const existing = await pool.query<{ kakao_place_id: string }>(
+    "SELECT kakao_place_id FROM candidates WHERE room_id=$1 AND dedup_key=ANY($2::text[]) AND deleted_at IS NULL AND review_status<>'REJECTED'",
+    [roomId, Array.from(matches.keys(), (id) => 'kakao:' + id)],
+  );
+  for (const row of existing.rows) matches.delete(row.kakao_place_id);
+}
+
+const venueKeywords = /스터디카페|스터디룸|보드게임|방탈출|볼링장|노래방|영화관|전시관|미술관|박물관|공원|회의실|공간대여|세미나실|파티룸|연습실|브런치|베이커리|디저트|카페|커피숍|커피|고깃집|삼겹살|치킨|피자|파스타|초밥|한식|중식|일식|양식|식당|음식점|맛집|이자카야|술집|호프|펍/gu;
+
+async function nearbyPlaces(provider: PlacesProvider, region: string, conditions: string) {
+  const landmark = region.replace(/\s*(?:근처|주변|인근|부근|일대)\s*$/u, '').trim() || region;
+  const terms = [...new Set(conditions.match(venueKeywords) ?? [])].slice(0, 3);
+  if (!terms.length) terms.push('음식점', '카페');
+  const [address, place] = await Promise.all([
+    provider('address', { query: landmark, page: 1 }),
+    provider('place', { query: landmark, page: 1 }),
+  ]);
+  const sameAddress = address.locations.find((location) => addressKey(location.address) === addressKey(landmark));
+  const anchor = sameAddress ?? place.locations[0] ?? address.locations[0];
+  const nearby = await Promise.all(terms.map((term) => provider('place', anchor ? {
+    query: term, page: 1, latitude: anchor.latitude, longitude: anchor.longitude, radius: 1500,
+  } : {
+    query: landmark + ' ' + term, page: 1,
+  })));
+  return nearby.flatMap((result) => result.locations);
 }
 
 export function aiRecommendationsRouter(pool: Pool, sessions: Sessions, provider: PlacesProvider, tickets: LocationTickets, recommend?: GeminiRecommendationProvider) {
@@ -47,31 +77,42 @@ export function aiRecommendationsRouter(pool: Pool, sessions: Sessions, provider
           ? '현재 ' + available + '개까지 추천받을 수 있어요.'
           : '등록 가능한 장소 수를 채웠어요.');
       }
-      const generated = await recommend(input);
-      const matches = new Map<string, { location: Location; recommendationReason: string }>();
+      const generated = await recommend({ ...input, count: Math.min(maxAiRecommendations, input.count + 3) });
+      const matches = new Map<string, Recommendation>();
       for (const { location, recommendationReason } of await Promise.all(generated.map(async (row) => {
-        const { locations } = await provider('place', { query: row.placeName, page: 1 });
-        const location = locations.find((place) => place.placeName && place.kakaoPlaceId &&
-          nameKey(place.placeName) === nameKey(row.placeName) && addressKey(place.address) === addressKey(row.address));
+        const { locations, parcelAddresses } = await provider('place', { query: row.placeName, page: 1, includeParcelAddresses: true });
+        const generatedAddress = addressKey(row.address);
+        const location = locations.find((place) => {
+          if (!place.placeName || !place.kakaoPlaceId || nameKey(place.placeName) !== nameKey(row.placeName)) return false;
+          const parcelAddress = parcelAddresses?.get(place.kakaoPlaceId);
+          return addressKey(place.address) === generatedAddress || (parcelAddress && addressKey(parcelAddress) === generatedAddress);
+        });
         return { location, recommendationReason: row.recommendationReason };
       }))) {
         if (location?.kakaoPlaceId && !matches.has(location.kakaoPlaceId)) {
-          matches.set(location.kakaoPlaceId, { location, recommendationReason });
+          matches.set(location.kakaoPlaceId, { location, recommendationReason, source: 'AI' });
         }
       }
-      if (!matches.size) {
-        response.json({ recommendations: [] });
-        return;
+      await removeRegistered(pool, room.id, matches);
+      if (matches.size < input.count) {
+        const nearby = new Map<string, Recommendation>();
+        const locations = await nearbyPlaces(provider, input.region, input.conditions).catch((error: unknown) => {
+          if (!matches.size || !(error instanceof ApiError)) throw error;
+          return [];
+        });
+        for (const location of locations) {
+          const id = location.kakaoPlaceId;
+          if (location.placeName && id && !matches.has(id) && !nearby.has(id)) {
+            nearby.set(id, { location, recommendationReason: '', source: 'KAKAO' });
+          }
+        }
+        await removeRegistered(pool, room.id, nearby);
+        for (const [id, suggestion] of nearby) matches.set(id, suggestion);
       }
-      const existing = await pool.query<{ kakao_place_id: string }>(
-        "SELECT kakao_place_id FROM candidates WHERE room_id=$1 AND dedup_key=ANY($2::text[]) AND deleted_at IS NULL AND review_status<>'REJECTED'",
-        [room.id, Array.from(matches.keys(), (id) => 'kakao:' + id)],
-      );
-      for (const row of existing.rows) matches.delete(row.kakao_place_id);
       response.json({
-        recommendations: Array.from(matches.values(), ({ location, recommendationReason }) => ({
+        recommendations: Array.from(matches.values()).slice(0, input.count).map(({ location, recommendationReason, source }) => ({
           selection: { ...location, selectionToken: tickets.issue(location, room.id, session.userId) },
-          recommendationReason,
+          recommendationReason, source,
         })),
       });
     },
